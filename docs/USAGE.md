@@ -29,6 +29,15 @@ Opening the menu, viewing the demo, and SD setup do not read your game files.
 | **E** | [Turn the CRT effect on or off](#crt-effect). |
 | **Q** | [Exit](#exit). |
 
+## Prepare a batch
+
+Copy one system's games into the app's `SRC` folder, using ZIPs, a folder per game,
+or individual files. Each ZIP is treated as one game, so include all its discs or tape sides.
+Finished files go into `DST`.
+
+To work in a separate folder, create `SRC` and `DST` inside it, then drag that
+folder onto `OptiMiyoo.bat`.
+
 ## SD setup
 
 Use **S** to enable or disable playlists, C64 tape files, and Atari Lynx `.lyx`
@@ -94,13 +103,33 @@ Some IPF copy-protection details cannot be preserved in DSK.
 
 ## Create playlists
 
-[Prepare a batch](#prepare-a-batch) for one system. Give separate discs matching
-names with a disc number so OptiMiyoo can group them:
+[Prepare a batch](#prepare-a-batch) for one system and give each disc the same
+game title followed by its disc number. For example, the two discs of a
+PlayStation game called `Game` would look like this in `SRC`:
 
 ```text
 Game (Disc 1).chd
 Game (Disc 2).chd
 ```
+
+1. Run `OptiMiyoo.bat` and choose the [system number](#systems-and-rom-folders).
+   For the PlayStation example, choose **5**.
+2. Choose [how to save single games and playlist media](#choose-how-to-save),
+   then [what to do with the originals](#originals-and-existing-files).
+3. Check `DST`. The example creates `Game.m3u` and a `.hidden` folder containing
+   the two discs. Copy the playlist and the whole `.hidden` folder to `Roms/PS`
+   on your SD card, then [refresh Onion's game list](#copy-to-your-miyoo).
+
+A multi-disc or multi-side game gets one visible playlist. A single disc or
+tape side stays visible on its own. Numbered system options keep the original
+media formats. Use the [C64 or ZX converter](#convert-disk-images) for conversion.
+
+The default Onion cores for **8: Amstrad CPC** (CrocoDS) and **9: ZX Spectrum**
+(Fuse) cannot load playlists. Playback needs a compatible core. [SD setup](#sd-setup)
+controls which file types appear in Onion's game list. ZX conversion remains
+available through **Z**.
+
+### Disc and tape names
 
 Inside a folder named after the game, `Disc 1.chd` and `Disc 2.chd` also work,
 as do names such as `(Disc 1).chd` and `(Disc 2).chd`.
@@ -110,11 +139,13 @@ For bare letter labels, include a space, such as `Disc A.chd` or
 `Tape A.tap`, or enclose the label in brackets. Compact numbers such as
 `Disc1.chd` and the common `SideA.tap` / `SideB.tap` names also work.
 Ordinary titles such as `Disco` and `Taper` stay separate games inside
-collection folders. These disc-label rules also apply to conversion.
+collection folders. These disc-label rules also apply to conversion. Keep different
+editions of the same game in separate batches.
+
+### PlayStation CUE files
 
 Keep CUE files, their tracks, and any matching SBI files together. A CUE file
-and its tracks count as one disc. Keep different editions of the same game in
-separate batches.
+and its tracks count as one disc.
 
 For PlayStation CUEs, each `FILE` entry must name a file beside the CUE, such as
 `FILE "Track.bin" BINARY`. The standard PCSX ReARMed core discards folders in
@@ -122,13 +153,16 @@ these entries, so OptiMiyoo refuses entries such as `Tracks/Track.bin`. Put the
 CUE and its tracks together and update the entries before retrying. The game
 folder itself can still be inside a collection. OptiMiyoo leaves the CUE and
 track bytes unchanged.
+
 Use UTF-8 for PlayStation CUEs. A UTF-8 byte-order mark is accepted before a
 short blank line or an introductory metadata line such as `REM` or `TITLE`.
 When a mark hides a command, save the CUE as UTF-8 without a byte-order mark
 and retry. Preparation preserves the original CUE bytes.
+
 Use uppercase `FILE` commands for PlayStation CUEs: PCSX ReARMed ignores
 lowercase or mixed-case spellings such as `file` and `FiLe`. If refused, change
 only the command to `FILE`, keeping the referenced filename spelling intact.
+
 Indent `FILE` with ordinary spaces and put an ordinary space immediately after
 the keyword. Tabs may follow that space before a quoted filename. Non-ASCII
 spacing around the command can hide its track from the core; if refused, change
@@ -142,20 +176,17 @@ extension to `.cue` and retry. Explicit rebuilding of loose sources already
 produces `.cue` and remains available. Track filenames and CUE contents are
 not changed by this check.
 
+### Text encodings
+
 CUE and playlist text must be valid UTF-8, or UTF-16/UTF-32 with a byte-order
-mark. OptiMiyoo refuses invalid encoding without rewriting the original files.
+mark. [PlayStation CUE files](#playstation-cue-files) specifically require UTF-8.
+OptiMiyoo refuses invalid encoding without rewriting the original files.
 An existing playlist with a UTF-8 byte-order mark cannot prove which output files
 it owns, because some cores read that mark as part of the first filename. Use a
 separate DST when such a playlist would need to authorize replacing existing output.
 ZIP filenames declared as UTF-8 must also contain valid UTF-8.
 
-Choose your [system number](#systems-and-rom-folders), then
-[how to save the files](#choose-how-to-save). Numbered options keep the game
-files in their original formats; use **C** or **Z** separately for conversion.
-
-A game with multiple discs or tape sides gets one playlist. Its game files go
-in `DST/.hidden`, and the playlist stays outside that folder so it appears in
-Onion's game list. Games with one disc or tape side stay visible without a playlist.
+### Playlist limits
 
 All generated playlists are limited to 1 MiB of UTF-8 text and 16,383 entries.
 For Amiga, Commodore 64 and VIC-20, the supported cores retain at most 20
@@ -186,20 +217,6 @@ OptiMiyoo keeps the originals and existing output when it refuses an oversized s
 | **7** | VIC-20 | `Roms/VIC20` |
 | **8** | Amstrad CPC | `Roms/CPC` |
 | **9** | ZX Spectrum | `Roms/ZXS` |
-
-The default Onion cores for **8: Amstrad CPC** (CrocoDS) and **9: ZX Spectrum**
-(Fuse) cannot load playlists. OptiMiyoo can create the files, but playback needs
-a compatible core. [SD setup](#sd-setup) does not add playlist support to a core.
-ZX conversion remains available through **Z**.
-
-## Prepare a batch
-
-Copy one system's games into the app's `SRC` folder, using ZIPs, a folder per game,
-or individual files. Each ZIP is treated as one game, so include all its discs or tape sides.
-Finished files go into `DST`.
-
-To work in a separate folder, create `SRC` and `DST` inside it, then drag that
-folder onto `OptiMiyoo.bat`.
 
 ## Choose how to save
 

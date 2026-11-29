@@ -40,7 +40,8 @@ folder onto `OptiMiyoo.bat`.
 
 [Prepare a batch](#prepare-a-batch) for one system and give each disc the same
 game title followed by its disc number. For example, the two discs of a
-PlayStation game called `Game` would look like this in `SRC`:
+PlayStation game called `Game` would look like this in `SRC`. Start this
+example with `DST` empty.
 
 ```text
 Game (Disc 1).chd
@@ -49,8 +50,11 @@ Game (Disc 2).chd
 
 1. Run `OptiMiyoo.bat` and choose the [system number](#systems-and-rom-folders).
    For the PlayStation example, choose **5**.
-2. Choose [how to save single games and playlist media](#choose-how-to-save),
-   then [what to do with the originals](#originals-and-existing-files).
+2. For this fresh PlayStation batch, press **Enter** at each of the next three
+   prompts. This selects **Loose files** for single games, **Folders** for
+   playlist media, and **Keep originals**. The single-game question appears
+   even when both files are discs of the same game. See [storage choices](#choose-how-to-save)
+   or [originals and existing files](#originals-and-existing-files) for other options.
 3. Check `DST`. The example creates `Game.m3u` and a `.hidden` folder containing
    the two discs. Copy the playlist and the whole `.hidden` folder to `Roms/PS`
    on your SD card, then [refresh Onion's game list](#copy-to-your-miyoo).
@@ -83,18 +87,32 @@ If a set does not group or play as expected, check the [disc and tape names](#di
 
 ## Convert disk images
 
-After [preparing a batch](#prepare-a-batch), choose **C** or **Z**, then
-[how to save the converted files](#choose-how-to-save).
-These options convert files without creating playlists.
+Choose the converter for your source format. To group the converted files for
+disc swapping later, see [Make playlists after conversion](#make-playlists-after-conversion).
 
 ### C64 converter: C
 
-Converts NIB/NBZ to G64. Existing G64 images are copied without conversion.
+1. [Prepare a batch](#prepare-a-batch) with C64 NIB or NBZ images in `SRC`,
+   then open `OptiMiyoo.bat` and choose **C**.
+2. For the default output, press **Enter** for **ZIPs**, then **Enter** for
+   **Keep originals**. The converter saves one ZIP per game in `DST`, containing
+   G64 images. Existing G64 images are copied.
+3. To play on your Miyoo, copy the contents of `DST` to `Roms/COMMODORE` and
+   [refresh Onion's game list](#copy-to-your-miyoo). For a multi-disc playlist,
+   [start a second batch](#make-playlists-after-conversion).
 
 ### ZX converter: Z
 
-Converts IPF to DSK. Existing DSK images are copied without conversion.
-Some IPF copy-protection details cannot be preserved in DSK.
+1. [Prepare a batch](#prepare-a-batch) with ZX Spectrum IPF images in `SRC`,
+   then open `OptiMiyoo.bat` and choose **Z**. Some IPF copy-protection details
+   cannot be preserved in DSK.
+2. For the default output, press **Enter** for **ZIPs**, then **Enter** for
+   **Keep originals**. The converter saves one ZIP per game in `DST`, containing
+   DSK images. Existing DSK images are copied.
+3. Copy the contents of `DST` to `Roms/ZXS` and
+   [refresh Onion's game list](#copy-to-your-miyoo). If your installed core
+   supports playlists, you can also [make a playlist](#make-playlists-after-conversion)
+   from these files. Onion's default Fuse core cannot load playlists.
 
 ### Make playlists after conversion
 

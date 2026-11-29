@@ -5,7 +5,7 @@ Create multi-disc playlists or convert C64 and ZX Spectrum disk images for
 
 **Development version: 0.9.0.**
 
-[**Download for Windows**](https://github.com/OptiBunny/OptiMiyoo/archive/refs/heads/main.zip)
+[**Download development ZIP for Windows**](https://github.com/OptiBunny/OptiMiyoo/archive/refs/heads/main.zip)
 · [**User guide**](docs/USAGE.md)
 
 ![Animated OptiMiyoo terminal interface](assets/preview.gif)

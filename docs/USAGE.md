@@ -33,8 +33,11 @@ Copy one system's games into the app's `SRC` folder, using ZIPs, a folder per ga
 or individual files. Each ZIP is treated as one game, so include all its discs or tape sides.
 Finished files go into `DST`.
 
-To work in a separate folder, create `SRC` and `DST` inside it, then drag that
-folder onto `OptiMiyoo.bat`.
+Double-click `OptiMiyoo.bat` to use the `SRC` and `DST` folders beside it.
+When you switch systems, create a new batch folder with its own `SRC` and empty
+`DST`. Put that system's games in its `SRC`, then drag the batch folder onto
+`OptiMiyoo.bat` and choose the matching menu option. You can keep earlier batches
+where they are.
 
 ## Create playlists
 
@@ -48,7 +51,7 @@ Game (Disc 1).chd
 Game (Disc 2).chd
 ```
 
-1. Run `OptiMiyoo.bat` and choose the [system number](#systems-and-rom-folders).
+1. [Open your batch](#prepare-a-batch) and choose the [system number](#systems-and-rom-folders).
    For the PlayStation example, choose **5**.
 2. For this fresh PlayStation batch, press **Enter** at each of the next three
    prompts. This selects **Loose files** for single games, **Folders** for
@@ -93,7 +96,7 @@ disc swapping later, see [Make playlists after conversion](#make-playlists-after
 ### C64 converter: C
 
 1. [Prepare a batch](#prepare-a-batch) with C64 NIB or NBZ images in `SRC`,
-   then open `OptiMiyoo.bat` and choose **C**.
+   then open that batch and choose **C**.
 2. For the default output, press **Enter** for **ZIPs**, then **Enter** for
    **Keep originals**. The converter saves one ZIP per game in `DST`, containing
    G64 images. Existing G64 images are copied.
@@ -104,7 +107,7 @@ disc swapping later, see [Make playlists after conversion](#make-playlists-after
 ### ZX converter: Z
 
 1. [Prepare a batch](#prepare-a-batch) with ZX Spectrum IPF images in `SRC`,
-   then open `OptiMiyoo.bat` and choose **Z**. Some IPF copy-protection details
+   then open that batch and choose **Z**. Some IPF copy-protection details
    cannot be preserved in DSK.
 2. For the default output, press **Enter** for **ZIPs**, then **Enter** for
    **Keep originals**. The converter saves one ZIP per game in `DST`, containing
@@ -168,7 +171,12 @@ If a file or folder with the same name already exists in `DST`:
 | **A** | Overwrite this and all later matches in the batch |
 | **S** | Skip this and all later matches in the batch |
 
-Overwriting a folder replaces all of its contents.
+An approved folder overwrite replaces all of its contents. Even after **Y** or
+**A**, OptiMiyoo checks for unrelated files and other playlists or CUE files
+that use the same media. If it refuses the overwrite, leave the existing output
+in place and run that game in a [separate batch](#prepare-a-batch) with an
+empty `DST`.
+
 Use **> / <** to see more of the file list. **B / Esc** stops the batch and returns
 to its output settings; **Q** stops the batch and quits. Neither choice overwrites
 the displayed files.
@@ -182,6 +190,10 @@ returns to the main menu and **Q** exits. Long results use **> / <** to page
 through the complete details and report paths. Filename spaces are retained
 when result lines wrap. The final results replace the
 preparation progress screen, including when no files were published.
+
+If the results say **Could not restore previous output from**, keep the backup
+at the path in the warning. Check the report for the affected output and copy
+the retained files to a separate recovery folder before trying again.
 
 If the results report incomplete cleanup of a previous output backup, the new
 output was saved. Inspect the retained path before removing anything there: it
@@ -212,7 +224,7 @@ These files can also contain private data; they are not part of a bug report by 
 
 ## Copy to your Miyoo
 
-Copy the contents of `DST`, including `.hidden` when present, to the system's
+Copy this batch's `DST` contents, including `.hidden` when present, to that system's
 [ROM folder](#systems-and-rom-folders) on your SD card. For playlists, use
 [SD setup](#sd-setup) if you have not already enabled the supported file types.
 
@@ -236,15 +248,18 @@ files in Onion's game list.
 Connect the card to your PC, choose **S**, and enter its drive or main folder,
 such as `E:\`. OptiMiyoo reads the existing `Emu` config files and shows which
 of the listed file types are **On**, **Off**, or **Partly enabled**. A system is
-**Unavailable** if its config is missing, unreadable, or invalid.
+**Unavailable** if its config is missing, unreadable, or invalid. An
+**Unfiltered** config already allows all file types and is left as it is.
 
-- Type **1**, then **Enter**, to turn all available systems on, or off if they are
-  already all on.
+- Type **1**, then **Enter**, to request **On** for all available systems. If
+  all are already on or selected to turn on, it requests **Off** instead.
 - Type a system's number, then **Enter**, to toggle that system.
 - Choose **A / Enter** to **Apply**, **B / Esc** to return to the SD path without
   saving, or **Q** to quit.
 
-**On** adds the listed file types; **Off** removes them from the game list.
+**On** adds the listed file types. **Off** removes them from the game list.
+The checklist keeps the original setting if **On** would make the config
+larger than 1 MiB or **Off** would leave the filter empty.
 Other file types and the game files themselves stay unchanged. Setup does not
 check, install, or switch emulator cores. The menu's support notes explain which
 cores can use the enabled files.

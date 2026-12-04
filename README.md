@@ -29,6 +29,7 @@ Create multi-disc playlists or convert C64 and ZX Spectrum disk images for
    For example, a two-disc PlayStation game produces a visible `.m3u` playlist
    and media in `.hidden`. Copy both to `Roms/PS`, then
    [refresh Onion's game list](docs/USAGE.md#copy-to-your-miyoo).
+   When you switch systems, [start a separate batch](docs/USAGE.md#prepare-a-batch).
 
 If playlists or other supported file types are missing from Onion's game list,
 connect the card to your PC, choose **S** for [SD setup](docs/USAGE.md#sd-setup),

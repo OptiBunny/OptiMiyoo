@@ -99,6 +99,10 @@ the current user's SID. Preparation and completion cancellation callbacks captur
 only their session and check function, avoiding closure chains that retain earlier
 job, receipt, and result metadata across batches.
 
+Broker startup transfers cleanup to the parent before returning the registered
+snapshot. If startup fails before that handoff, the startup path cleans up its
+partial registration.
+
 Menu-only sessions have no collection broker or native-job broker. They can ask
 for a parent-owned policy choice, hand off that matching selection, choose SD
 setup, or change the display preference. An accepted processing handoff stops
@@ -529,6 +533,10 @@ bytes must be preserved. Config parsing rejects malformed UTF-8/JSON, ambiguous
 or duplicate properties, excessive nesting, invalid extension tokens, and files
 over the configured size limit. Extra files created by the updater are not imported.
 
+Existing configs with an unrestricted extension filter stay untouched. Turning
+a file type off must keep at least one extension in the filter. Setup refuses a
+proposed addition that would take a config over the size limit.
+
 Before publication, validate every selected proposed config, reacquire write
 authority for the original, and compare it with the captured bytes. Reject linked
 or multiply hard-linked write targets. Create a new backup set and retain the
@@ -547,6 +555,9 @@ Recovery paths retain their native characters until the host visibly escapes
 controls, so advice never silently drops characters from a recovery destination.
 
 ### Terminal output and diagnostics
+
+The Windows Terminal handoff escapes install, entry-point, and storage paths
+as PowerShell string literals, including paths with typographic apostrophes.
 
 The terminal relay filters worker control sequences. Trusted prompts pause/drain
 worker output and take keyboard ownership so a child cannot answer its own policy

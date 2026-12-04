@@ -31,7 +31,7 @@ $script:Total = 0
 $script:LogPath = $null; $script:LogWriter=$null
 $script:LogDisabled=$false
 $script:ReportProblem=$false
-$script:AppVersion='0.9.0'
+$script:AppVersion=if ($optiInstalledVersion) {$optiInstalledVersion}else{'0.9.0'}
 $script:Processed=0; $script:Ok=0
 $script:Clock=[Diagnostics.Stopwatch]::StartNew()
 . (Join-Path (Split-Path -Parent $script:AppRoot) 'ui/display.ps1')
@@ -47,14 +47,14 @@ Initialize-Display
 $script:UiSystem='ZXS / IPF -> DSK'
 function Write-Log([string]$Message) {Write-LogFile $Message}
 function Format-Duration([double]$Seconds) {
-    $t=[TimeSpan]::FromSeconds([Math]::Max(0,$Seconds))
+    $t=[TimeSpan]::FromSeconds([Math]::Floor([Math]::Max(0.0,$Seconds)))
     return ('{0:00}:{1:00}:{2:00}' -f [Math]::Floor($t.TotalHours),$t.Minutes,$t.Seconds)
 }
 
 function Invoke-ZXExplicitOutputs([string]$Root,[string]$Storage,[string]$SourcePolicy,[string]$Existing) {
+    Show-ConversionStart 'ZX Spectrum / IPF -> DSK'
     $groups=@(Get-ConversionSourceGroups (Join-Path $Root 'SRC') (Join-Path $Root 'DST') $Storage 'ZX')
     $script:ExplicitEngineReady=$false
-    Show-ConversionStart 'ZX Spectrum / IPF -> DSK'
     Invoke-ConversionGroupBatch $groups $Root $SourcePolicy $Existing {
         param($item,$source,$target,$temp,$index,$count)
         if ($item.Converter -eq 'HxC') {
@@ -371,15 +371,17 @@ function Test-CapsIPFEngine([string]$EnginePath, [string]$InputPath) {
     $run = Invoke-IPFEngineText $EnginePath $arguments $InputPath 30000
     $output = [string]$run.Output
     $capsLoadFailure = ($output -match "(?i)Can't load CAPSImg\.dll|Failed to load CAPS library|No Caps lib available")
-    $ipfDetected = ($output -match '(?i)IPF_libIsValidDiskFile\s*:\s*IPF file')
-    $sourceLoadFailure = ($output -match "(?i)No loader support the file|Can't open/load source image")
+    # HxC recognizes the suffix before opening the image. Only a successful
+    # -infos load prints the loader name as the file type.
+    $ipfLoaded = ($output -match '(?im)^File type[ \t]*:[ \t]*SPS_IPF[ \t]+-')
+    $sourceLoadFailure = ($output -match "(?im)No loader support the file|Can't open/load source image|^Load error!")
 
     Write-Diagnostic ('===== CAPS/IPF PREFLIGHT: ' + $label + ' =====')
     Write-Diagnostic ('Input: ' + $InputPath)
     Write-Diagnostic ('Runtime prefix: ' + $(if ($script:EngineRuntimeDirs.ContainsKey($EnginePath)) { [string]$script:EngineRuntimeDirs[$EnginePath] } else { '(none)' }))
     Write-Diagnostic ('Exit code: ' + $run.ExitCode)
     Write-Diagnostic ('Timed out: ' + $run.TimedOut)
-    Write-Diagnostic ('IPF detected: ' + $ipfDetected)
+    Write-Diagnostic ('IPF loaded: ' + $ipfLoaded)
     Write-Diagnostic ('CAPS load failure: ' + $capsLoadFailure)
     Write-Diagnostic ('Source load failure: ' + $sourceLoadFailure)
     Write-Diagnostic $output
@@ -391,13 +393,16 @@ function Test-CapsIPFEngine([string]$EnginePath, [string]$InputPath) {
     if ($capsLoadFailure) {
         return [PSCustomObject]@{ Success=$false; CapsLoadFailure=$true; Detail=($label + ' cannot load CAPSImg.dll or one of its runtime dependencies.') }
     }
-    if ($ipfDetected -and -not $sourceLoadFailure) {
+    if ($run.ExitCode -ne 0) {
+        return [PSCustomObject]@{ Success=$false; CapsLoadFailure=$false; Detail=($label + ' exited with code ' + $run.ExitCode + ' during IPF preflight.') }
+    }
+    if ($ipfLoaded -and -not $sourceLoadFailure) {
         return [PSCustomObject]@{ Success=$true; CapsLoadFailure=$false; Detail='' }
     }
     if ($sourceLoadFailure) {
         return [PSCustomObject]@{ Success=$false; CapsLoadFailure=$false; Detail=($label + ' could not load the IPF image.') }
     }
-    return [PSCustomObject]@{ Success=$false; CapsLoadFailure=$false; Detail=($label + ' did not recognize the probe file as an IPF image.') }
+    return [PSCustomObject]@{ Success=$false; CapsLoadFailure=$false; Detail=($label + ' did not confirm a successful IPF load.') }
 }
 
 function Ensure-CapsIPFReady($ProbeItem) {
@@ -518,21 +523,33 @@ function Stage-LooseIPF([string]$InputPath) {
         New-SourcePolicyOwnedDirectory $tempRoot
         $tempLease=Open-SourcePolicyDirectoryLease $tempRoot;$tempIdentity=$tempLease.DirectoryIdentity
         $tempFile = Join-Path $tempRoot 'disk.ipf'
-        # Open the preservation source explicitly read-only, then give HxC only the staged copy.
-        $input = [IO.File]::Open($InputPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        $output = [IO.File]::Open($tempFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-        Initialize-ArchiveLimits
-        if ($input.Length -gt 512MB) {throw 'Disk image exceeds the supported 512 MiB size limit; original kept.'}
-        [void][OptiMiyoo.ArchiveLimits]::CopyBounded($input,$output,512MB)
-        $output.Flush()
+        $copyFailed=$false
+        try {
+            # Give HxC only the staged copy of the read-only preservation source.
+            $input = [IO.File]::Open($InputPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $output = [IO.File]::Open($tempFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            Initialize-ArchiveLimits
+            if ($input.Length -gt 512MB) {throw 'Disk image exceeds the supported 512 MiB size limit; original kept.'}
+            [void][OptiMiyoo.ArchiveLimits]::CopyBounded($input,$output,512MB)
+            $output.Flush()
+        } catch {
+            $copyFailed=$true
+            throw
+        } finally {
+            $closeFailure=$null
+            foreach($stream in $output,$input){
+                if($null -eq $stream){continue}
+                try {$stream.Dispose()}
+                catch {if($null -eq $closeFailure){$closeFailure=$_}}
+            }
+            if($closeFailure -and -not $copyFailed){throw $closeFailure}
+        }
         $complete=$true
         return [PSCustomObject]@{ Path=$tempFile; TempRoot=$tempRoot; TempLease=$tempLease; TempIdentity=$tempIdentity }
     } finally {
-        if ($output) { $output.Dispose() }
-        if ($input) { $input.Dispose() }
         if (-not $complete) {
-            if ($tempLease) {$tempLease.Dispose()}
-            if ($tempIdentity) {Remove-ZXWorkPath $tempRoot (Get-OptiScratchRoot) $tempIdentity}
+            try {if ($tempLease) {$tempLease.Dispose()}}
+            finally {if ($tempIdentity) {Remove-ZXWorkPath $tempRoot (Get-OptiScratchRoot) $tempIdentity}}
         }
     }
 }
@@ -543,18 +560,34 @@ function Expand-OneZipIPF([string]$ZipPath,[string]$EntryName) {
     try {
         New-SourcePolicyOwnedDirectory $tempRoot
         $tempLease=Open-SourcePolicyDirectoryLease $tempRoot;$tempIdentity=$tempLease.DirectoryIdentity
-        $zip=Open-ArchiveWithBudget -Path $ZipPath -Profile Floppy
-        $matches=@();for($i=0;$i -lt $zip.Entries.Count;$i++){if($zip.Entries[$i].FullName -ceq $EntryName){$matches+=,$i}}
-        if($matches.Count -ne 1){throw 'Missing or duplicate disk entry in ZIP.'}
-        Show-Stage 'Preparing disk from ZIP in sandbox' $EntryName 0
-        $tempFile=Join-Path $tempRoot 'disk.ipf'
-        $null=Invoke-ArchiveSandbox -ZipPath $ZipPath -Archive $zip -Profile Floppy -Operation File -EntryIndex $matches[0] -MaximumBytes 512MB -Destination $tempFile -Progress {param($index,$count,$done,$length) Show-Stage 'Reading ZIP payload in sandbox' 'Checking decompressed disk bytes' (100*$done/[Math]::Max(1,$length))}
-        $complete=$true;return [pscustomobject]@{Path=$tempFile;TempRoot=$tempRoot;TempLease=$tempLease;TempIdentity=$tempIdentity}
+        $extractFailed=$false
+        try {
+            $zip=Open-ArchiveWithBudget -Path $ZipPath -Profile Floppy
+            $entryIndex=-1
+            for($i=0;$i -lt $zip.Entries.Count;$i++){
+                if(-not [string]::Equals($zip.Entries[$i].FullName,$EntryName,[StringComparison]::Ordinal)){continue}
+                if($entryIndex -ge 0){throw 'Missing or duplicate disk entry in ZIP.'}
+                $entryIndex=$i
+            }
+            if($entryIndex -lt 0){throw 'Missing or duplicate disk entry in ZIP.'}
+            Show-Stage 'Preparing disk from ZIP in sandbox' $EntryName 0
+            $tempFile=Join-Path $tempRoot 'disk.ipf'
+            $null=Invoke-ArchiveSandbox -ZipPath $ZipPath -Archive $zip -Profile Floppy -Operation File -EntryIndex $entryIndex -MaximumBytes 512MB -Destination $tempFile -Progress {param($index,$count,$done,$length) Show-Stage 'Reading ZIP payload in sandbox' 'Checking decompressed disk bytes' (100*$done/[Math]::Max(1,$length))}
+        } catch {
+            $extractFailed=$true
+            throw
+        } finally {
+            if($zip){
+                try {$zip.Dispose()}
+                catch {if(-not $extractFailed){throw}}
+            }
+        }
+        $complete=$true
+        return [pscustomobject]@{Path=$tempFile;TempRoot=$tempRoot;TempLease=$tempLease;TempIdentity=$tempIdentity}
     } finally {
-        if($zip){$zip.Dispose()}
         if(-not $complete){
-            if($tempLease){$tempLease.Dispose()}
-            if($tempIdentity){Remove-ZXWorkPath $tempRoot (Get-OptiScratchRoot) $tempIdentity}
+            try {if($tempLease){$tempLease.Dispose()}}
+            finally {if($tempIdentity){Remove-ZXWorkPath $tempRoot (Get-OptiScratchRoot) $tempIdentity}}
         }
     }
 }
@@ -577,7 +610,7 @@ function Read-DskBlock([IO.Stream]$Stream,[byte[]]$Buffer) {
 function Test-DskStream([IO.Stream]$Stream,[long]$Length) {
     try {
         if ($Length -lt 256 -or $Length -gt 64MB) {return $false}
-        $disk=New-Object byte[] 256
+        $disk=[byte[]]::new(256)
         if (-not (Read-DskBlock $Stream $disk)) {return $false}
         $signature=[Text.Encoding]::ASCII.GetString($disk,0,34)
         $extended=$signature -ceq "EXTENDED CPC DSK File`r`nDisk-Info`r`n"
@@ -589,8 +622,17 @@ function Test-DskStream([IO.Stream]$Stream,[long]$Length) {
         $standardSize=[int]$disk[0x32]+256*[int]$disk[0x33]
         if (-not $extended -and $standardSize -lt 256) {return $false}
         [long]$position=256
-        $track=New-Object byte[] 256
-        $scratch=New-Object byte[] 65536
+        $track=[byte[]]::new(256)
+        # Each read already covers at most one declared track payload.
+        $largestTrack=$standardSize
+        if ($extended) {
+            $largestPages=0
+            for ($i=0; $i -lt $trackSides; $i++) {
+                $largestPages=[Math]::Max($largestPages,[int]$disk[0x34+$i])
+            }
+            $largestTrack=256*$largestPages
+        }
+        $scratch=[byte[]]::new([Math]::Max(0,$largestTrack-256))
         for ($i=0; $i -lt $trackSides; $i++) {
             $size=$standardSize
             if ($extended) {$size=256*[int]$disk[0x34+$i]}
@@ -647,8 +689,7 @@ function Invoke-HxCOnce([string]$EnginePath, [string]$InputPath, [string]$Output
     $run = Invoke-IPFEngineText $EnginePath $arguments $InputPath 120000
     Show-Stage 'Verifying DSK output' ([IO.Path]::GetFileName($InputPath))
     $valid = Test-DSK $OutputPath
-    $detail = $run.Output
-    if ([string]::IsNullOrWhiteSpace($detail)) { $detail = '(no stdout/stderr text)' }
+    $detail = [string]$run.Output
 
     Write-Diagnostic ('===== CONVERSION ATTEMPT: ' + $label + ' =====')
     Write-Diagnostic ('Input: ' + $InputPath)
@@ -659,7 +700,8 @@ function Invoke-HxCOnce([string]$EnginePath, [string]$InputPath, [string]$Output
     Write-Diagnostic ('Timed out: ' + $run.TimedOut)
     Write-Diagnostic ('Output DSK valid: ' + $valid)
     Write-Diagnostic '--- HxC stdout/stderr (bounded capture) ---'
-    Write-Diagnostic $detail
+    if ([string]::IsNullOrWhiteSpace($detail)) {Write-Diagnostic '(no stdout/stderr text)'}
+    else {Write-Diagnostic $detail}
     Write-Diagnostic '===== END CONVERSION ATTEMPT ====='
 
     if ($run.TimedOut) {
@@ -670,13 +712,21 @@ function Invoke-HxCOnce([string]$EnginePath, [string]$InputPath, [string]$Output
     }
 
     $infoArguments = ('-verbose -finput:"{0}" -infos' -f $InputPath)
-    $info = Invoke-IPFEngineText $EnginePath $infoArguments $InputPath 30000
+    # Supplemental input information belongs in the log. The batch error
+    # should continue to describe the failed conversion.
     Write-Diagnostic ('===== INPUT INFO AFTER FAILURE: ' + $label + ' =====')
     Write-Diagnostic ('Arguments: ' + $infoArguments)
-    Write-Diagnostic ('Exit code: ' + $info.ExitCode)
-    Write-Diagnostic $info.Output
+    try {
+        $info = Invoke-IPFEngineText $EnginePath $infoArguments $InputPath 30000
+        Write-Diagnostic ('Exit code: ' + $info.ExitCode)
+        Write-Diagnostic ('Timed out: ' + $info.TimedOut)
+        Write-Diagnostic $info.Output
+    } catch {Write-Diagnostic ('Input information unavailable: ' + $_.Exception.Message)}
     Write-Diagnostic '===== END INPUT INFO ====='
-    if (-not [string]::IsNullOrWhiteSpace($info.Output)) { $detail += "`r`n--- input-info ---`r`n" + $info.Output }
+    if ([string]::IsNullOrWhiteSpace($detail)) {
+        $detail='HxC completed without producing a valid DSK.'
+        if ($run.ExitCode -ne 0) {$detail='HxC exited with code '+$run.ExitCode+' without producing a valid DSK.'}
+    }
     return [PSCustomObject]@{ Success=$false; Detail=$detail; Engine=$label }
 }
 

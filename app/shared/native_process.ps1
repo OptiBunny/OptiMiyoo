@@ -17,7 +17,7 @@ namespace OptiMiyoo {
         private readonly StreamReader reader;
         private readonly int maximum;
         private readonly object gate=new object();
-        private readonly StringBuilder text=new StringBuilder();
+        private readonly StringBuilder text;
         private readonly ConcurrentQueue<string> lines=new ConcurrentQueue<string>();
         private readonly Task worker;
         private int queued;
@@ -25,9 +25,11 @@ namespace OptiMiyoo {
         private string failure;
         public bool LimitExceeded {get {return exceeded;}}
         public string Failure {get {lock(gate) {return failure;}}}
-        public NativeTextCapture(StreamReader source,int limit) {
+        public NativeTextCapture(StreamReader source,int limit) : this(source,limit,true) {}
+        public NativeTextCapture(StreamReader source,int limit,bool retainText) {
             if (source==null || limit<1) throw new ArgumentException("A stream and positive output limit are required.");
             reader=source;maximum=limit;
+            if (retainText) text=new StringBuilder();
             worker=Task.Factory.StartNew(Read, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
         private void Line(StringBuilder line) {
@@ -39,12 +41,12 @@ namespace OptiMiyoo {
         private void Read() {
             char[] buffer=new char[4096];StringBuilder line=new StringBuilder();
             try {
-                int count;
+                int count,captured=0;
                 while ((count=reader.Read(buffer,0,buffer.Length))>0) {
-                    int take;
-                    lock(gate) {
-                        take=Math.Min(count,maximum-text.Length);
-                        if (take>0) text.Append(buffer,0,take);
+                    int take=Math.Min(count,maximum-captured);
+                    captured+=take;
+                    if (text!=null && take>0) {
+                        lock(gate) {text.Append(buffer,0,take);}
                     }
                     for (int i=0;i<take;i++) {
                         char c=buffer[i];
@@ -71,7 +73,7 @@ namespace OptiMiyoo {
             if (!lines.TryDequeue(out line)) return null;
             Interlocked.Decrement(ref queued);return line;
         }
-        public string Text() {lock(gate) {return text.ToString();}}
+        public string Text() {lock(gate) {return text==null?String.Empty:text.ToString();}}
         public bool Wait(int milliseconds) {return worker.Wait(milliseconds);}
         public void Dispose() {
             try {reader.Dispose();} catch {}
@@ -128,6 +130,8 @@ function Close-NativeSandboxJob($Job) {
     if (-not $Job) {return}
     $Job.Dispose()
     if ($Job.CleanupWarning) {
-        Write-Warning ('Sandbox cleanup warning: '+(ConvertTo-SafeExternalLine $Job.CleanupWarning))
+        # A diagnostic must not interrupt the caller's remaining cleanup.
+        try {Write-Warning ('Sandbox cleanup warning: '+(ConvertTo-SafeExternalLine $Job.CleanupWarning))}
+        catch [Management.Automation.ActionPreferenceStopException] {}
     }
 }

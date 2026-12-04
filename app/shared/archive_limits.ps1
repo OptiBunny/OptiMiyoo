@@ -12,6 +12,14 @@ namespace OptiMiyoo {
             if (bytes.Length!=count) throw new InvalidDataException("Truncated ZIP metadata; source kept.");
             return bytes;
         }
+        private static void ReadExact(BinaryReader reader, byte[] buffer, int count) {
+            int offset=0;
+            while (offset<count) {
+                int read=reader.Read(buffer,offset,count-offset);
+                if (read==0) throw new InvalidDataException("Truncated ZIP metadata; source kept.");
+                offset+=read;
+            }
+        }
         private static ushort U16(byte[] bytes,int offset) {return BitConverter.ToUInt16(bytes,offset);}
         private static uint U32(byte[] bytes,int offset) {return BitConverter.ToUInt32(bytes,offset);}
         private static ulong U64(byte[] bytes,int offset) {return BitConverter.ToUInt64(bytes,offset);}
@@ -80,9 +88,13 @@ namespace OptiMiyoo {
                     if (size>(ulong)maxDirectory) throw new InvalidDataException("ZIP metadata-size limit exceeded; source kept.");
                     if (onDisk!=count || count>size/46 || offset>(ulong)directoryLimit || size!=(ulong)directoryLimit-offset) throw new InvalidDataException("ZIP directory bounds are invalid.");
                     long directoryEnd=(long)(offset+size);stream.Position=(long)offset;ulong total=0;
+                    // Reuse directory buffers across members. Most extended metadata
+                    // is irrelevant here unless an entry carries ZIP64 size fields.
+                    byte[] header=new byte[46], name=null;
+                    var strictUtf8=new System.Text.UTF8Encoding(false,true);
                     for (ulong i=0;i<count;i++) {
                         if (directoryEnd-stream.Position<46) throw new InvalidDataException("Truncated ZIP directory entry.");
-                        byte[] header=Read(reader,46);
+                        ReadExact(reader,header,header.Length);
                         if (U32(header,0)!=0x02014b50U) throw new InvalidDataException("Invalid ZIP directory entry.");
                         if ((U16(header,8)&0x2041)!=0) throw new InvalidDataException("Encrypted ZIP entries are unsupported.");
                         if (U16(header,34)!=0) throw new InvalidDataException("Split ZIP entries are unsupported.");
@@ -90,11 +102,12 @@ namespace OptiMiyoo {
                         if (nameLength>4096) throw new InvalidDataException("ZIP entry name exceeds the safe path-length limit.");
                         if (nameLength+extraLength+commentLength>directoryEnd-stream.Position) throw new InvalidDataException("Truncated ZIP entry metadata.");
                         bool declaredUtf8=(U16(header,8)&0x0800)!=0;
-                        byte[] name=null;
-                        if (declaredUtf8 || utf8MemberNames!=null) {name=Read(reader,nameLength);}
-                        else {stream.Position+=nameLength;}
+                        if (declaredUtf8 || utf8MemberNames!=null) {
+                            if (name==null) name=new byte[4096];
+                            ReadExact(reader,name,nameLength);
+                        } else {stream.Position+=nameLength;}
                         if (declaredUtf8) {
-                            try {new System.Text.UTF8Encoding(false,true).GetCharCount(name);}
+                            try {strictUtf8.GetCharCount(name,0,nameLength);}
                             catch (System.Text.DecoderFallbackException error) {
                                 throw new InvalidDataException("ZIP entry name contains invalid UTF-8; source kept.",error);
                             }
@@ -102,15 +115,15 @@ namespace OptiMiyoo {
                         // Onion OS PUAE substitutes underscores for non-ASCII filename bytes.
                         // The preserved ZIP and explicit selector must agree on an ASCII name.
                         if (utf8MemberNames!=null && utf8MemberNames[(int)i]!=null) {
-                            byte[] expected=new System.Text.UTF8Encoding(false,true).GetBytes(utf8MemberNames[(int)i]);
-                            bool equal=name.Length==expected.Length;
-                            for (int n=0;equal && n<name.Length;n++) {equal=name[n]<128 && name[n]==expected[n];}
+                            byte[] expected=strictUtf8.GetBytes(utf8MemberNames[(int)i]);
+                            bool equal=nameLength==expected.Length;
+                            for (int n=0;equal && n<nameLength;n++) {equal=name[n]<128 && name[n]==expected[n];}
                             if (!equal) throw new InvalidDataException("Onion OS PUAE requires ASCII member names for Amiga multi-disc ZIP playlists. Choose Folders or Loose files storage, or use ASCII names inside the ZIP. Original kept.");
                         }
-                        byte[] extra=Read(reader,extraLength);stream.Position+=commentLength;
                         ulong expanded=U32(header,24),compressed=U32(header,20),localOffset=U32(header,42);
                         bool needExpanded=expanded==0xffffffffU,needCompressed=compressed==0xffffffffU,needOffset=localOffset==0xffffffffU;
                         if (needExpanded || needCompressed || needOffset) {
+                            byte[] extra=Read(reader,extraLength);
                             bool found=false;
                             for (int field=0;field+4<=extra.Length;) {
                                 int length=U16(extra,field+2),next=field+4+length;
@@ -128,7 +141,8 @@ namespace OptiMiyoo {
                                 field=next;
                             }
                             if (!found) throw new InvalidDataException("ZIP64 entry sizes are missing.");
-                        }
+                        } else {stream.Position+=extraLength;}
+                        stream.Position+=commentLength;
                         if (expanded>(ulong)maxEntry) throw new InvalidDataException("ZIP entry expanded-size limit exceeded; source kept.");
                         if (expanded>(ulong)maxTotal-total) throw new InvalidDataException("ZIP expanded-size limit exceeded; split the collection into smaller archives.");
                         if (compressed>(ulong)stream.Length || localOffset>offset || compressed>offset-localOffset) throw new InvalidDataException("ZIP entry data bounds are invalid.");

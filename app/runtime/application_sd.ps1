@@ -37,9 +37,22 @@ function Get-ApplicationSdState($Session) {
 }
 
 function Read-ApplicationSdBytes([IO.Stream]$Stream,[long]$Maximum) {
-    if($Stream.Length -gt $Maximum){throw 'SD metadata exceeds its supported size.'}
-    $Stream.Position=0;$memory=New-Object IO.MemoryStream
-    try{$Stream.CopyTo($memory);if($memory.Length -ne $Stream.Length -or $memory.Length -gt $Maximum){throw 'SD metadata changed while reading.'};return ,$memory.ToArray()}finally{$memory.Dispose();$Stream.Position=0}
+    $length=$Stream.Length
+    if($length -gt $Maximum -or $length -gt [int]::MaxValue){throw 'SD metadata exceeds its supported size.'}
+    $Stream.Position=0
+    try {
+        # The leased config is seekable and has a known size. Read into the
+        # result once, preserving the snapshot bound even if its length changes.
+        $bytes=[byte[]]::new([int]$length)
+        $offset=0
+        while($offset -lt $bytes.Length){
+            $read=$Stream.Read($bytes,$offset,$bytes.Length-$offset)
+            if($read -le 0){throw 'SD metadata changed while reading.'}
+            $offset+=$read
+        }
+        if($Stream.Length -ne $length -or $Stream.ReadByte() -ne -1){throw 'SD metadata changed while reading.'}
+        return ,$bytes
+    } finally {$Stream.Position=0}
 }
 
 function Add-ApplicationSdSnapshotFile($State,[string]$Relative,[long]$Maximum,[switch]$Config) {
@@ -79,7 +92,7 @@ function Add-ApplicationSdSnapshotFile($State,[string]$Relative,[long]$Maximum,[
         else{$lease.Stream.CopyTo($output)}
         $output.Flush($true);$output.Dispose();$output=$null
         $State.TotalBytes+=$lease.Stream.Length
-        $State.Files[$Relative]=[pscustomobject]@{Path=$path;Relative=$Relative;Lease=$lease;Bytes=$bytes;Config=[bool]$Config;OriginalValid=$false;Expected=$null;Changed=$false;Folder='';Extensions=@()}
+        $State.Files[$Relative]=[pscustomobject]@{Path=$path;Relative=$Relative;Lease=$lease;Bytes=$bytes;Config=[bool]$Config;OriginalValid=$false;Expected=$null;Changed=$false;Folder='';Extensions=@();OriginalTypeState='Unknown';OffWouldClearFilter=$false;FilterReason='';EnableLimitReason=''}
         $lease=$null
     }finally{
         # A failed staged flush can also fail during close; release the original
@@ -101,7 +114,7 @@ function New-ApplicationSdSession {
     if($originalPrefix.Equals($workPrefix,[StringComparison]::OrdinalIgnoreCase) -or $originalPrefix.StartsWith($workPrefix,[StringComparison]::OrdinalIgnoreCase) -or $workPrefix.StartsWith($originalPrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'SD staging must be separate from the selected SD root.'}
     if(-not [IO.Directory]::Exists($work)){throw 'SD staging must already exist and belong to the application session.'}
     $state=[pscustomobject]@{Handle=$null;OriginalRoot=$original;StagedRoot=(Join-Path $work 'Onion');RootLease=$null;Files=@{};UnavailableConfigs=@{};TotalBytes=0L;Closed=$false;Completed=$false;SelectionFinalized=$false;BackupRoot=$null;VerifiedBackups=(New-Object 'Collections.Generic.List[object]');UnverifiedBackups=(New-Object 'Collections.Generic.List[object]')}
-    $workLease=$null;$registered=$false
+    $workLease=$null;$registered=$false;$startupFailure=$null
     try {
         if($CancellationCheck -and (& $CancellationCheck)){throw [OperationCanceledException]::new('SD setup cancelled.')}
         $state.RootLease=[OptiMiyoo.OnionPathLease]::Open($original,$original,$true,$false,$false)
@@ -124,9 +137,10 @@ function New-ApplicationSdSession {
             # The original and its parents are already pinned. Validate the
             # captured bytes without reopening or rereading the SD card.
             # Invalid configs never receive authority for a replacement.
+            $originalAssessment=$null
             try {
                 $file.Extensions=[string[]]@(Get-OnionSetupExtensions $profile)
-                $file.Expected=Get-OnionConfigPatch -Original $file.Bytes -Extensions $file.Extensions
+                $file.Expected=Get-OnionConfigPatch -Original $file.Bytes -Extensions $file.Extensions -OriginalAssessment ([ref]$originalAssessment)
                 $file.OriginalValid=$true
             }
             catch [IO.InvalidDataException] {
@@ -135,9 +149,16 @@ function New-ApplicationSdSession {
                 # the oversized On edit still has no replacement authority.
                 $limit=$_.Exception.Data['OptiMiyoo.SdConfigOutputLimit']
                 $file.OriginalValid=($limit -is [bool] -and $limit)
+                if($file.OriginalValid){$file.EnableLimitReason='Enabling these file types would exceed the 1 MiB config limit'}
+                if($_.Exception.Data['OptiMiyoo.OnionFilterKeep'] -ceq 'Unfiltered'){$file.FilterReason=$_.Exception.Message}
                 $file.Expected=$null
             }
             catch{$file.Expected=$null}
+            # The checklist and unchanged receipts use this same frozen assessment.
+            if($originalAssessment){
+                $file.OriginalTypeState=$originalAssessment.State
+                $file.OffWouldClearFilter=$originalAssessment.OffWouldClearFilter
+            }
         }
         if($CancellationCheck -and (& $CancellationCheck)){throw [OperationCanceledException]::new('SD setup cancelled.')}
         if($Progress){$null=& $Progress 'Reading config files' 'Config files read and checked.' $profiles.Count $profiles.Count 'systems'}
@@ -147,20 +168,32 @@ function New-ApplicationSdSession {
         if($null -ne $SessionOwner){$SessionOwner.Session=$handle}
         $registered=$true
         return $handle
+    }catch{
+        $startupFailure=$_
+        throw
     }finally{
+        # Engine Stop can interrupt registration or the return assignment.
+        # A populated caller slot owns cleanup even before the flag is set.
+        $callerReceived=($null -ne $SessionOwner -and $null -ne $state.Handle -and [object]::ReferenceEquals($SessionOwner.Session,$state.Handle))
+        $cleanupFailures=New-Object 'Collections.Generic.List[object]'
         try {
-            # Engine Stop can interrupt registration or the return assignment.
-            # A populated caller slot owns cleanup even before the flag is set.
-            $callerReceived=($null -ne $SessionOwner -and $null -ne $state.Handle -and [object]::ReferenceEquals($SessionOwner.Session,$state.Handle))
-            if(-not $registered -and -not $callerReceived){
-                try{
-                    foreach($file in $state.Files.Values){if($file.Lease){$file.Lease.Dispose();$file.Lease=$null}}
-                }finally{
-                    try{if($state.RootLease){$state.RootLease.Dispose();$state.RootLease=$null}}
-                    finally{if($state.Handle){$script:ApplicationSdStates.Remove($state.Handle.Id)}}
+            if(-not $registered -and -not $callerReceived){Close-ApplicationSdState $state}
+        }catch{$cleanupFailures.Add($_)}
+        finally{
+            try{if($workLease){$workLease.Dispose()}}
+            catch{
+                $cleanupFailures.Add($_)
+                # A standalone caller may lose the return value on a close error.
+                if($registered -and -not $callerReceived){
+                    try{Close-ApplicationSdState $state}
+                    catch{$cleanupFailures.Add($_)}
                 }
             }
-        }finally{if($workLease){$workLease.Dispose()}}
+        }
+        if($cleanupFailures.Count){
+            if($startupFailure){$startupFailure.Exception.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($cleanupFailures | ForEach-Object {$_.Exception.Message})}
+            else{throw $cleanupFailures[0]}
+        }
     }
 }
 
@@ -170,17 +203,25 @@ function Get-ApplicationSdSelection {
     foreach($profile in @(Get-OnionSetupProfiles $script:ApplicationSdCodeRoot)) {
         $folder=$profile.Folder;if($profile.EmuFolder){$folder=$profile.EmuFolder}
         $relative='Emu/'+$folder+'/config.json';$status='Unavailable';$reason='No config found';$available=$false
+        $onBlockReason='';$offBlockReason=''
         if($state.Files.ContainsKey($relative)) {
             $file=$state.Files[$relative];$reason='Invalid config'
-            if($file.OriginalValid) {
-                $status=Get-OnionSetupExtensionState -Original $file.Bytes -Extensions @(Get-OnionSetupExtensions $profile)
+            if($file.FilterReason -and -not $file.OriginalValid) {
+                $status='Unfiltered';$reason=$file.FilterReason
+            } elseif($file.OriginalValid) {
+                $status=$file.OriginalTypeState
                 $available=$true;$reason=''
+                if($file.EnableLimitReason){$onBlockReason='On would exceed 1 MiB'}
+                if($file.OffWouldClearFilter){$offBlockReason='Off would clear the filter'}
             }
         } elseif($state.UnavailableConfigs.ContainsKey($relative)) {
             $reason=$state.UnavailableConfigs[$relative].Reason
         }
         # Return display-only copies. Callers never receive bytes or leases.
-        [pscustomobject]@{Id=[string]$profile.Folder;State=$status;Available=$available;Intent='Keep';Reason=$reason}
+        [pscustomobject]@{
+            Id=[string]$profile.Folder;State=$status;OriginalState=$status;Available=$available;Intent='Keep';Reason=$reason
+            OnBlockReason=$onBlockReason;OffBlockReason=$offBlockReason
+        }
     }
 }
 
@@ -199,7 +240,7 @@ function Set-ApplicationSdSelection {
     })
     if($Items.Count -ne $known.Count){throw 'SD selection must include each installed system profile exactly once.'}
     # Checklist IDs and intents are protocol tokens, not linguistic text.
-    $seen=[Collections.Hashtable]::new([StringComparer]::Ordinal);$expected=@{};$enable=New-Object 'Collections.Generic.List[string]';$disable=New-Object 'Collections.Generic.List[string]'
+    $seen=[Collections.Hashtable]::new([StringComparer]::Ordinal);$expected=@{};$filterReasons=@{};$enable=New-Object 'Collections.Generic.List[string]';$disable=New-Object 'Collections.Generic.List[string]'
     foreach($item in $Items) {
         $id=[string]$item.Id;$match=@($known | Where-Object {[string]::Equals($_.Id,$id,[StringComparison]::Ordinal)})
         if($match.Count -ne 1 -or $seen.ContainsKey($id)){throw 'Unknown or duplicate SD selection.'}
@@ -216,14 +257,26 @@ function Set-ApplicationSdSelection {
             switch -CaseSensitive ($item.Intent) {
                 'Keep' {$patch=$file.Bytes}
                 # Startup already computed the exact On patch from the pinned bytes.
-                'On' {$patch=$file.Expected;$enable.Add($id)}
-                'Off' {$patch=Get-OnionConfigPatch -Original $file.Bytes -Extensions @() -RemoveExtensions $extensions;$disable.Add($id)}
+                'On' {
+                    $patch=$file.Expected;$enable.Add($id)
+                    if($file.EnableLimitReason){$filterReasons[$relative]=$file.EnableLimitReason}
+                }
+                'Off' {
+                    try {
+                        $patch=Get-OnionConfigPatch -Original $file.Bytes -Extensions @() -RemoveExtensions $extensions
+                        $disable.Add($id)
+                    } catch [IO.InvalidDataException] {
+                        if($_.Exception.Data['OptiMiyoo.OnionFilterKeep'] -cne 'LastExtension'){throw}
+                        $patch=$file.Bytes;$filterReasons[$relative]=$_.Exception.Message
+                    }
+                }
             }
         }
         $expected[$relative]=$patch
     }
     # Publish authority atomically only after the entire selection validates.
     foreach($relative in $expected.Keys){$state.Files[$relative].Expected=$expected[$relative]}
+    foreach($relative in $filterReasons.Keys){$state.Files[$relative].FilterReason=$filterReasons[$relative]}
     $state.SelectionFinalized=$true
     return @{SelectionOnly=$true;EnableSystems=[string[]]$enable.ToArray();DisableSystems=[string[]]$disable.ToArray()}
 }
@@ -236,7 +289,8 @@ function ConvertTo-ApplicationSdSelection {
         foreach($id in $ids) {
             $match=@($items | Where-Object {[string]::Equals($_.Id,$id,[StringComparison]::OrdinalIgnoreCase)})
             if($match.Count -ne 1 -or $seen.ContainsKey($id)){throw 'Unknown, duplicate or conflicting SD selection.'}
-            $seen[$id]=$true;$match[0].Intent=$intent
+            $seen[$id]=$true
+            if($match[0].State -cne 'Unfiltered'){$match[0].Intent=$intent}
         }
     }
     Set-ApplicationSdSelection -Session $Session -Items $items
@@ -261,16 +315,33 @@ function Invoke-ApplicationSdChecklist {
         $number=0
         if(-not [int]::TryParse($answer,[ref]$number) -or $number -lt 1 -or $number -gt $items.Count+1){$message='Choose a number / A: Apply / B/Esc: Back / Q: Exit';continue}
         if($number -eq 1) {
-            $available=@($items | Where-Object {$_.Available})
-            if(-not $available.Count){$message='No valid installed configs are available to change.';continue}
-            $next='On';if(@($available | Where-Object {$_.State -ne 'On'}).Count -eq 0){$next='Off'}
-            foreach($item in $available){$item.State=$next;$item.Intent=$next}
+            $targets=@($items | Where-Object {$_.Available})
+            if(-not $targets.Count){$message='No valid installed configs are available to change.';continue}
         } else {
             $item=$items[$number-2]
             if(-not $item.Available){$message=$item.Id+': '+$item.Reason+'.';continue}
-            $next='On';if($item.State -eq 'On'){$next='Off'}
-            $item.State=$next;$item.Intent=$next
+            $targets=@($item)
         }
+        # The next toggle follows the requested intent. The checkbox previews
+        # only what Apply can actually save from the pinned original.
+        $next='Off'
+        foreach($item in $targets){
+            $requested=if($item.Intent -eq 'Keep'){$item.State}else{$item.Intent}
+            if($requested -ne 'On'){$next='On';break}
+        }
+        $blocked=0
+        foreach($item in $targets){
+            $item.Intent=$next
+            $reason=if($next -eq 'On'){$item.OnBlockReason}else{$item.OffBlockReason}
+            if($reason){
+                $item.State=$item.OriginalState
+                $message=$item.Id+': '+$reason+'.'
+                $blocked++
+            }else{
+                $item.State=$next
+            }
+        }
+        if($blocked -gt 1){$message=$blocked.ToString()+' settings will stay unchanged.'}
     }
     } finally {if($null -ne $controlC){[Console]::TreatControlCAsInput=$controlC}}
 }
@@ -329,8 +400,8 @@ function Complete-ApplicationSdSession {
             $target=Join-Path $state.StagedRoot $file.Relative.Replace('/',[IO.Path]::DirectorySeparatorChar)
             $lease=[OptiMiyoo.OnionPathLease]::Open($target,$state.StagedRoot,$false,$false,$false);$stagedLeases.Add($lease)
             $bytes=Read-ApplicationSdBytes $lease.Stream 1048576
-            if([Convert]::ToBase64String($bytes) -ceq [Convert]::ToBase64String($file.Bytes)){$checked++;continue}
-            if($null -eq $file.Expected -or [Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($file.Expected)){throw 'SD sandbox proposed an unapproved config change; originals kept.'}
+            if([OptiMiyoo.OnionPathLease]::SameBytes($bytes,$file.Bytes)){$checked++;continue}
+            if($null -eq $file.Expected -or -not [OptiMiyoo.OnionPathLease]::SameBytes($bytes,$file.Expected)){throw 'SD sandbox proposed an unapproved config change; originals kept.'}
             $file.Changed=$true
             $checked++
         }
@@ -344,20 +415,27 @@ function Complete-ApplicationSdSession {
                 $skipped++;$results.Add([pscustomobject]@{System=$file.Folder;State='Kept';FileTypeState='Unknown';Failed=$false;Reason=$file.Reason});continue
             }
             if(-not $file.Changed){
-                $before=Get-ApplicationSdFileTypeState $file.Bytes $file.Extensions
-                $skipped++;$results.Add([pscustomobject]@{System=$file.Folder;State='Kept';FileTypeState=$before;Failed=$false});continue
+                $before=$file.OriginalTypeState
+                $reason=$file.FilterReason
+                # With no explicit selection, setup tries enabling each installed config.
+                if(-not $state.SelectionFinalized -and $file.EnableLimitReason){$reason=$file.EnableLimitReason}
+                $skipped++;$results.Add([pscustomobject]@{System=$file.Folder;State='Kept';FileTypeState=$before;Failed=$false;Reason=$reason});continue
             }
             $after=Get-ApplicationSdFileTypeState $file.Expected $file.Extensions
             $writeLease=$null;$backupLease=$null;$backupDirectoryLease=$null;$writeStarted=$false;$restored=$false;$writeFailure=$null
+            $failureStep='Could not open config.json for writing.'
             try {
                 $file.Lease.Dispose();$file.Lease=$null
                 $writeLease=[OptiMiyoo.OnionPathLease]::Open($file.Path,$state.OriginalRoot,$false,$true,$false)
+                $failureStep='Could not verify the original config before saving.'
                 $current=Read-ApplicationSdBytes $writeLease.Stream 1048576
-                if([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($file.Bytes)){throw 'Original SD config changed during setup.'}
+                if(-not [OptiMiyoo.OnionPathLease]::SameBytes($current,$file.Bytes)){throw 'Original SD config changed during setup.'}
                 if(-not $state.BackupRoot){
+                    $failureStep='Could not create the Backups folder.'
                     $backupSetLease=[OptiMiyoo.OnionPathLease]::CreateBackupSet($state.OriginalRoot)
                     $state.BackupRoot=$backupSetLease.DirectoryPath
                 }
+                $failureStep='Could not save an original config backup.'
                 $backup=Join-Path (Join-Path $state.BackupRoot 'Emu') $file.Folder
                 Assert-PlainOnionPath $backup $state.OriginalRoot
                 $backupDirectoryLease=[OptiMiyoo.OnionPathLease]::CreateDirectory($backup,$state.OriginalRoot)
@@ -368,6 +446,7 @@ function Complete-ApplicationSdSession {
                 $backupRecord=[pscustomobject]@{System=$file.Folder;Path=$backupPath};$state.UnverifiedBackups.Add($backupRecord)
                 & $script:ApplicationSdModule {param($stream,$bytes)Write-OnionBytesVerified $stream $bytes 'SD backup'} $backupLease.Stream $file.Bytes
                 [void]$state.UnverifiedBackups.Remove($backupRecord);$state.VerifiedBackups.Add($backupRecord)
+                $failureStep='Could not save the selected change.'
                 $writeStarted=$true
                 & $script:ApplicationSdModule {param($stream,$bytes)Write-OnionBytesVerified $stream $bytes 'Updated config'} $writeLease.Stream $file.Expected
                 $changed++;$results.Add([pscustomobject]@{System=$file.Folder;State='Updated';FileTypeState=$after;Failed=$false})
@@ -384,7 +463,15 @@ function Complete-ApplicationSdSession {
                     }
                 }
                 $result='Kept';if($restored){$result='Restored'}
-                $results.Add([pscustomobject]@{System=$file.Folder;State=$result;FileTypeState='Unknown';Failed=$true})
+                $cause=$writeFailure.Exception.GetBaseException()
+                $detail=$cause.Message
+                # Use system text for Windows I/O errors to avoid repeating paths.
+                if($cause -is [ComponentModel.Win32Exception]){
+                    $detail=[ComponentModel.Win32Exception]::new($cause.NativeErrorCode).Message
+                }elseif(($cause.HResult -band -65536) -eq 0x80070000){
+                    $detail=[ComponentModel.Win32Exception]::new($cause.HResult -band 65535).Message
+                }
+                $results.Add([pscustomobject]@{System=$file.Folder;State=$result;FileTypeState='Unknown';Failed=$true;Reason=($failureStep+' '+$detail)})
             }finally{
                 # A buffered stream can fail again while closing after a real
                 # write/restore error. Release every lease without replacing
@@ -428,11 +515,30 @@ function Complete-ApplicationSdSession {
     }
 }
 
+function Close-ApplicationSdState($State) {
+    $State.Closed=$true
+    $failure=$null
+    try{
+        foreach($file in $State.Files.Values){
+            if(-not $file.Lease){continue}
+            try{$file.Lease.Dispose()}
+            catch{if(-not $failure){$failure=$_}}
+            finally{$file.Lease=$null}
+        }
+    }finally{
+        try{if($State.RootLease){$State.RootLease.Dispose()}}
+        catch{if(-not $failure){$failure=$_}}
+        finally{
+            $State.RootLease=$null
+            if($State.Handle){$script:ApplicationSdStates.Remove($State.Handle.Id)}
+        }
+    }
+    if($failure){throw $failure}
+}
+
 function Close-ApplicationSdSession {
     param([Parameter(Mandatory=$true)]$Session)
-    $state=Get-ApplicationSdState $Session;$state.Closed=$true
-    try{foreach($file in $state.Files.Values){if($file.Lease){$file.Lease.Dispose();$file.Lease=$null}}}
-    finally{if($state.RootLease){$state.RootLease.Dispose();$state.RootLease=$null};$script:ApplicationSdStates.Remove($Session.Id)}
+    Close-ApplicationSdState (Get-ApplicationSdState $Session)
 }
 
 function Get-ApplicationSdResultLines {
@@ -450,6 +556,8 @@ function Get-ApplicationSdResultLines {
         if($item.Failed) {
             $status='Failed (no changes saved)'
             if($item.State -eq 'Restored'){$status='Failed (original settings restored)'}
+        } elseif($item.State -eq 'Kept' -and $item.FileTypeState -cne 'Unknown' -and $item.Reason) {
+            $status='Unchanged - '+$item.Reason
         } elseif($item.FileTypeState) {
             if($item.State -eq 'Updated') {
                 switch($item.FileTypeState){'On'{$status='Enabled'}'Off'{$status='Disabled'}}
@@ -458,11 +566,17 @@ function Get-ApplicationSdResultLines {
                     'On'{$status='Already on'}
                     'Off'{$status='Already off'}
                     'Partial'{$status='Unchanged (partly enabled)'}
-                    'Unknown'{$status='Unchanged (unverified)'}
+                    'Unknown' {
+                        $status='Unchanged (unverified)'
+                        if(-not [string]::IsNullOrWhiteSpace($item.Reason)){$status+=' - '+$item.Reason}
+                    }
                 }
             }
         }
         ConvertTo-ApplicationPromptPath ($item.System+': '+$status)
+        if($item.Failed -and -not [string]::IsNullOrWhiteSpace($item.Reason)){
+            ConvertTo-ApplicationPromptPath ('  '+$item.Reason)
+        }
     }
     if ($Result.VerifiedBackups) {
         ''
@@ -530,6 +644,20 @@ function Resolve-ApplicationSdInput([string]$Text,[switch]$Literal) {
     return $choice
 }
 
+function Get-ApplicationSdPlainPathLine([string]$Text,[int]$Columns,[int]$PreviousWidth=0) {
+    $limit=[Math]::Max(0,$Columns-1)
+    $prefix='INPUT > '
+    $prefix=$prefix.Substring(0,[Math]::Min($prefix.Length,$limit))
+    $visibleText=ConvertTo-SafeExternalLine $Text
+    $viewport=Get-InputViewport $visibleText $visibleText.Length ($limit-$prefix.Length)
+    $width=$prefix.Length+$viewport.Caret
+    $erase=[Math]::Max(0,[Math]::Min($limit,$PreviousWidth)-$width)
+    return [pscustomobject]@{
+        Text=$prefix+$viewport.Text+(' '*$erase)+([string][char]8*$erase)
+        Width=$width
+    }
+}
+
 function Read-ApplicationSdConsolePath {
     param([string]$InitialText='', [string]$ErrorMessage='', $Session=$null)
     if($Host.Name -ne 'ConsoleHost' -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected){throw 'SD selection requires the parent console.'}
@@ -543,11 +671,12 @@ function Read-ApplicationSdConsolePath {
     $idleWatch=$null;$script:UiIdlePoseOverride=$null
     Reset-MioSparseCrt
     if($sparseIdle){Reset-MioIdleInput;$idleWatch=[Diagnostics.Stopwatch]::StartNew()}
-    $fallbackTextLength=0
+    $plainLine=$null
     if(-not $script:UiVT){
-        $visibleText=ConvertTo-SafeExternalLine $text;$fallbackTextLength=$visibleText.Length
-        $plainPrompt='INPUT >'
-        [Console]::WriteLine($title);foreach($line in @(Get-PlainMenuRows $rows -Prompt $prompt)){[Console]::WriteLine($line)};[Console]::Write($plainPrompt+' '+$visibleText)
+        $plainLine=Get-ApplicationSdPlainPathLine $text ([Console]::WindowWidth)
+        [Console]::WriteLine($title)
+        foreach($line in @(Get-PlainMenuRows $rows -Prompt $prompt)){[Console]::WriteLine($line)}
+        [Console]::Write($plainLine.Text)
     }
     try {while($true) {
         if(Update-DisplaySize -Throttled){$layout=Get-MenuLayout -Rows $rows -Prompt $prompt;$dirty=$true}
@@ -565,7 +694,7 @@ function Read-ApplicationSdConsolePath {
         }
         if([Console]::KeyAvailable) {
             $key=[Console]::ReadKey($true)
-            if($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+            if([int]$key.KeyChar -eq 3 -or ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
                 if($Session){$Session.Stop()}
                 throw [OperationCanceledException]::new('Application cancelled.')
             }
@@ -580,7 +709,6 @@ function Read-ApplicationSdConsolePath {
                 continue
             }
             if($key.Key -eq [ConsoleKey]::Enter){
-                if(-not $script:UiVT){[Console]::WriteLine()}
                 $selected=$text.Trim(' ').Trim('"')
                 return $selected
             }
@@ -588,12 +716,14 @@ function Read-ApplicationSdConsolePath {
             elseif($key.KeyChar -ne [char]0 -and $text.Length -lt 32767){$text+=[string]$key.KeyChar}
             $dirty=$true
             if(-not $script:UiVT){
-                $visibleText=ConvertTo-SafeExternalLine $text
-                [Console]::Write("`r"+$plainPrompt+' '+$visibleText+(' '*[Math]::Max(1,$fallbackTextLength-$visibleText.Length)))
-                $fallbackTextLength=$visibleText.Length
+                $plainLine=Get-ApplicationSdPlainPathLine $text ([Console]::WindowWidth) $plainLine.Width
+                [Console]::Write("`r"+$plainLine.Text)
             }
         }else{Wait-DisplayFrame 30}
-    }} finally {$script:UiIdlePoseOverride=$null;Reset-MioSparseCrt;if($idleWatch){$idleWatch.Stop()}}
+    }} finally {
+        if($plainLine){try {[Console]::WriteLine()} catch {}}
+        $script:UiIdlePoseOverride=$null;Reset-MioSparseCrt;if($idleWatch){$idleWatch.Stop()}
+    }
 }
 
 function Invoke-ApplicationSdFolderPrompt {

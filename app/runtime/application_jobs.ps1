@@ -31,14 +31,20 @@ function New-ApplicationJobBroker {
 function Close-ApplicationNativeJob {
     param($State,$Job)
     if (-not $Job) {return}
+    $failure=$null
     try {
         if ($Job.Native) {Close-NativeSandboxJob $Job.Native}
-    } finally {
-        foreach ($resource in @($Job.Out,$Job.Err,$Job.InputLease,$Job.ParentLease)) {
-            if ($resource) {$resource.Dispose()}
-        }
-        [void]$State.Jobs.Remove($Job.Id)
+    } catch {$failure=$_}
+    finally {
+        try {
+            foreach ($resource in @($Job.Out,$Job.Err,$Job.InputLease,$Job.ParentLease)) {
+                if (-not $resource) {continue}
+                try {$resource.Dispose()}
+                catch {if ($null -eq $failure) {$failure=$_}}
+            }
+        } finally {[void]$State.Jobs.Remove($Job.Id)}
     }
+    if ($failure) {throw $failure}
 }
 
 function Close-ApplicationJobBroker {
@@ -159,7 +165,7 @@ function Invoke-ApplicationNativeRequest {
         Out=$null;Err=$null;InputLease=$null;ParentLease=$null;InputHash=$null;Destination=$null;
         ReceiptKind=$(if($kind -eq 'Nib'){'Nib'}else{'HxC'});Timer=[Diagnostics.Stopwatch]::StartNew();
         Timeout=120;Done=$false;ExitCode=-1;TimedOut=$false;LimitExceeded=$false;CaptureFailed=$false;Failure=$null}
-    $registered=$false
+    $registered=$false;$startupFailed=$false
     try {
         $inputFile=$null;$outputName=$null
         if ($mode -ne 'Modules') {
@@ -208,16 +214,27 @@ function Invoke-ApplicationNativeRequest {
         # Validation, hashing and sandbox preparation are not converter run time.
         $job.Timer.Restart()
         $null=& $checkCancellation
-        $job.Out=New-Object OptiMiyoo.NativeTextCapture($job.Native.StandardOutput,1048576)
-        $job.Err=New-Object OptiMiyoo.NativeTextCapture($job.Native.StandardError,1048576)
+        # Native.Read sends queued lines. Keep their existing bounds without
+        # holding a second full diagnostic copy for each stream.
+        $job.Out=New-Object OptiMiyoo.NativeTextCapture($job.Native.StandardOutput,1048576,$false)
+        $job.Err=New-Object OptiMiyoo.NativeTextCapture($job.Native.StandardError,1048576,$false)
         $null=& $checkCancellation
         $State.Jobs.Add($job.Id,$job)
         $registered=$true
         return @{TaskId=$job.Id}
+    } catch {
+        $startupFailed=$true
+        throw
     } finally {
         # Engine Stop bypasses catch. Startup owns every native resource until
         # the job registry makes it reachable by session cleanup.
-        if(-not $registered){Close-ApplicationNativeJob $State $job}
+        if(-not $registered){
+            try {Close-ApplicationNativeJob $State $job}
+            catch {
+                if(-not $startupFailed -and -not $nativeRequestCommand.Stopping){throw}
+                try {Write-Warning ('Native task cleanup failed: '+(ConvertTo-SafeExternalLine $_.Exception.Message))} catch {}
+            }
+        }
     }
 }
 
@@ -283,8 +300,9 @@ function Invoke-ApplicationEngineText([string]$EnginePath,[string]$Arguments) {
         $mode='Convert';$inputPath=$Matches[1];$outputPath=$Matches[2]
     } else {throw 'Unrecognized isolated HxC operation.'}
     $capture=New-ApplicationNativeCapture $kind $mode $inputPath $outputPath
-    $text=New-Object Text.StringBuilder
+    $failed=$false
     try {
+        $text=New-Object Text.StringBuilder
         do {
             $done=$capture.WaitForExit(125)
             while ($null -ne ($line=$capture.NextLine())) {[void]$text.AppendLine($line)}
@@ -294,5 +312,11 @@ function Invoke-ApplicationEngineText([string]$EnginePath,[string]$Arguments) {
         while ($null -ne ($line=$capture.NextLine())) {[void]$text.AppendLine($line)}
         if ($capture.Failure) {throw $capture.Failure}
         return [pscustomobject]@{ExitCode=$capture.Code;Output=$text.ToString().Trim();TimedOut=$capture.TimedOut}
-    } finally {$capture.Dispose()}
+    } catch {
+        $failed=$true
+        throw
+    } finally {
+        # A lost broker connection can fail during both capture and shutdown.
+        try {$capture.Dispose()} catch {if(-not $failed){throw}}
+    }
 }

@@ -106,7 +106,7 @@ function New-ApplicationStagedCode {
     [void][IO.Directory]::CreateDirectory($build);[void][IO.Directory]::CreateDirectory($helpers)
     $compiler=Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     if (-not [IO.File]::Exists($compiler)) {throw 'The Windows .NET Framework compiler is required to prepare the isolated application.'}
-    $process=$null;$started=$false;$names=New-Object Collections.Generic.List[string]
+    $process=$null;$started=$false;$compileFailed=$false;$names=New-Object Collections.Generic.List[string]
     try {
         for($index=0;$index -lt $sources.Count;$index++) {$name='s'+$index+'.cs';$names.Add($name);$sourcePath=Join-Path $build $name;Assert-OptiPathBudget -Path $sourcePath;[IO.File]::WriteAllText($sourcePath,$sources[$index],$encoding)}
         $start=New-Object Diagnostics.ProcessStartInfo
@@ -122,9 +122,19 @@ function New-ApplicationStagedCode {
         if (-not $process.WaitForExit(60000)) {throw 'The application helper compiler timed out.'}
         if ($process.ExitCode -ne 0) {throw ('The installed application helpers could not be compiled: '+($stdout.Result+$stderr.Result))}
         [IO.File]::Move((Join-Path $build 'a.dll'),(Join-Path $helpers 'application.dll'))
+    } catch {
+        $compileFailed=$true
+        throw
     } finally {
-        if ($process) {try {if($started -and -not $process.HasExited){$process.Kill();[void]$process.WaitForExit(5000)}}finally{$process.Dispose()}}
-        if ([IO.Directory]::Exists($build)) {[OptiMiyoo.SourceRemovalLeaseV128]::DeleteOwned($build,$Session.RootPath)}
+        try {
+            if ($process) {try {if($started -and -not $process.HasExited){$process.Kill();[void]$process.WaitForExit(5000)}}finally{$process.Dispose()}}
+            if ([IO.Directory]::Exists($build)) {[OptiMiyoo.SourceRemovalLeaseV128]::DeleteOwned($build,$Session.RootPath)}
+        } catch {
+            if (-not $compileFailed) {throw}
+            # Keep the original compilation error visible even when cleanup fails.
+            try {Write-Warning 'Application helper build cleanup failed: temporary files may remain.'}
+            catch [Management.Automation.ActionPreferenceStopException] {}
+        }
     }
     return [pscustomobject]@{Assemblies=[string[]]@('helpers/application.dll');HelperCount=$sources.Count}
 }

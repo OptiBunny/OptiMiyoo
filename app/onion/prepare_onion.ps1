@@ -13,7 +13,7 @@ if (-not (Test-ApplicationWorker)) {
     exit (Enter-ApplicationHost -ApplicationRoot (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Entry SD -Arguments $PSBoundParameters)
 }
 $exitCode=0
-$script:AppVersion='0.9.0'
+$script:AppVersion=if ($optiInstalledVersion) {$optiInstalledVersion}else{'0.9.0'}
 $ScriptDir=Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 . (Join-Path $ScriptDir 'onion/core_support.ps1')
 . (Join-Path $ScriptDir 'shared/compile_support.ps1')
@@ -65,6 +65,33 @@ namespace OptiMiyoo {
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
         private readonly List<SafeFileHandle> directories = new List<SafeFileHandle>();
+        // Modern .NET compares array spans. Framework's sequence comparer enumerates.
+        private static readonly bool useSpanSequenceComparison = Environment.Version.Major >= 5;
+        public static bool SameBytes(byte[] left, byte[] right) {
+            if (Object.ReferenceEquals(left, right)) return true;
+            if (left == null || right == null || left.Length != right.Length) return false;
+            if (useSpanSequenceComparison) return System.Linq.Enumerable.SequenceEqual(left, right);
+            for (int i = 0; i < left.Length; i++) {
+                if (left[i] != right[i]) return false;
+            }
+            return true;
+        }
+
+        public static bool VerifyReadback(Stream stream, byte[] expected) {
+            if (stream.Length != expected.Length) return false;
+            byte[] buffer = new byte[Math.Min(65536, expected.Length)];
+            int offset = 0;
+            while (offset < expected.Length) {
+                int count = stream.Read(buffer, 0, Math.Min(buffer.Length, expected.Length - offset));
+                if (count <= 0) return false;
+                for (int i = 0; i < count; i++) {
+                    if (buffer[i] != expected[offset + i]) return false;
+                }
+                offset += count;
+            }
+            return stream.ReadByte() == -1;
+        }
+
         private FileStream stream;
         public FileStream Stream { get { return stream; } }
         public string DirectoryPath { get; private set; }
@@ -224,9 +251,7 @@ function Write-OnionBytesVerified([IO.FileStream]$Stream,[byte[]]$Bytes,[string]
     $Stream.Position=0
     $Stream.Write($Bytes,0,$Bytes.Length); $Stream.SetLength($Bytes.Length); $Stream.Flush($true)
     $Stream.Position=0
-    $memory=New-Object IO.MemoryStream
-    try {$Stream.CopyTo($memory); $checked=$memory.ToArray()} finally {$memory.Dispose()}
-    if ([Convert]::ToBase64String($checked) -cne [Convert]::ToBase64String($Bytes)) {throw ($Description+' verification failed.')}
+    if (-not [OptiMiyoo.OnionPathLease]::VerifyReadback($Stream,$Bytes)) {throw ($Description+' verification failed.')}
 }
 
 $rootLease=$null;$backupSetLease=$null;$backupRoot=$null;$display=$false
@@ -297,7 +322,12 @@ try {
                 if ($disable) {$newBytes=Get-OnionConfigPatch -Original $original -Extensions @() -RemoveExtensions $extensions}
                 else {$newBytes=Get-OnionConfigPatch -Original $original -Extensions $extensions}
             } catch [IO.InvalidDataException] {
-                # Only the helper's bounded-output rejection is an unverified
+                $filterKeep=$_.Exception.Data['OptiMiyoo.OnionFilterKeep']
+                if($filterKeep -ceq 'Unfiltered' -or $filterKeep -ceq 'LastExtension'){
+                    Write-OnionText ('KEPT: '+$folder+' - '+$_.Exception.Message)
+                    continue
+                }
+                # The helper's bounded-output rejection is an unverified
                 # skip. Other patch failures still fail the preparation.
                 $outputLimit=$_.Exception.Data['OptiMiyoo.SdConfigOutputLimit']
                 if($outputLimit -isnot [bool] -or -not $outputLimit){throw}
@@ -305,7 +335,7 @@ try {
                 Write-OnionText ('UNVERIFIED: '+$folder+' - '+$_.Exception.Message)
                 continue
             }
-            if ([Convert]::ToBase64String($newBytes) -ceq [Convert]::ToBase64String($original)) {Write-OnionText ('READY: '+$folder+' / '+($extensions -join ', ')+' already '+$action+'d'); continue}
+            if ([OptiMiyoo.OnionPathLease]::SameBytes($newBytes,$original)) {Write-OnionText ('READY: '+$folder+' / '+($extensions -join ', ')+' already '+$action+'d'); continue}
             # An already prepared config only needs read access. Upgrade to a
             # writable handle only for a real edit, then recheck the bytes from
             # that handle so a change during the reopen cannot be overwritten.
@@ -315,7 +345,7 @@ try {
             if ($stream.Length -gt 1MB) {throw 'config.json exceeds the supported 1 MiB text limit.'}
             $memory=New-Object IO.MemoryStream
             try {$stream.CopyTo($memory); $current=$memory.ToArray()} finally {$memory.Dispose()}
-            if ([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {throw 'Config changed during setup. Run the check again.'}
+            if (-not [OptiMiyoo.OnionPathLease]::SameBytes($current,$original)) {throw 'Config changed during setup. Run the check again.'}
             if (-not $backupRoot) {
                 $backupSetLease=[OptiMiyoo.OnionPathLease]::CreateBackupSet($OnionRoot)
                 $backupRoot=$backupSetLease.DirectoryPath

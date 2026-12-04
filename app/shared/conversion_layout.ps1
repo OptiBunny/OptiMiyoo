@@ -127,7 +127,7 @@ function Get-ConversionGameIdentity([string]$Relative,[bool]$Archive) {
             }
         }
     }
-    if (-not $Archive -and -not $usedFolderTitle -and $parent -and $title.Equals([IO.Path]::GetFileName($parent),[StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $Archive -and -not $usedFolderTitle -and $parent -and (Test-WindowsOrdinalName $title ([IO.Path]::GetFileName($parent)))) {
         $title=[IO.Path]::GetFileName($parent);$parent=([string][IO.Path]::GetDirectoryName($parent)).Replace('\','/')
     }
     $stem=$title;if ($parent) {$stem=$parent+'/'+$title}
@@ -140,10 +140,10 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
     $items=New-Object 'System.Collections.Generic.List[object]';$pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($SourceRoot)
     $extensions=@('.ipf','.dsk');if ($Kind -eq 'C64') {$extensions=@('.nib','.nbz','.g64')}
     $scanned=0
-    while ($pending.Count) {foreach ($file in @(Get-ChildItem -LiteralPath $pending.Pop() -Force | Sort-Object Name)) {
+    while ($pending.Count) {foreach ($file in @([IO.DirectoryInfo]::new($pending.Pop()).GetFileSystemInfos() | Sort-Object Name)) {
         if (++$scanned -gt 100000) {throw 'Conversion input scan exceeds the entry limit.'}
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}
-        if ($file.PSIsContainer) {$pending.Push($file.FullName);continue}
+        if ($file.Attributes -band [IO.FileAttributes]::Directory) {$pending.Push($file.FullName);continue}
         if ($file.Extension -notin @('.zip')+$extensions) {continue}
         $entries=New-Object 'System.Collections.Generic.List[object]';$errorText='';$archive=$null
         try {
@@ -176,17 +176,9 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
 }
 
 function Get-ConversionDiskLabelKey([string]$Label) {
-    # Only the comparison key changes: preserve each original filename. Decimal
-    # scripts and leading zeroes must not disguise a repeated logical disk.
-    return [regex]::Replace($Label.ToLowerInvariant(), '\d+', {
-        param($match)
-        $normalized=New-Object Text.StringBuilder
-        foreach($character in $match.Value.ToCharArray()) {
-            [void]$normalized.Append([char](48+[Globalization.CharUnicodeInfo]::GetDecimalDigitValue($character)))
-        }
-        $digits=$normalized.ToString().TrimStart('0');if(-not $digits){$digits='0'}
-        return $digits
-    })
+    # Decimal scripts and leading zeroes identify the same logical disk.
+    Initialize-SourcePolicyNative
+    return [OptiMiyoo.ConversionDiskLabels]::Label($Label)
 }
 
 function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$DestinationRoot,[string]$Storage) {
@@ -194,18 +186,33 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
     if ($Items.Count -gt 100000) {throw 'Conversion batch exceeds the output member limit.'}
     $prefix=[IO.Path]::GetFullPath($SourceRoot).TrimEnd('\','/')+'\';$auto=$Storage -eq 'Auto'
     # Auto keys are literal input paths; inferred game titles stay conservative.
-    $groups=@{};if($auto){$groups=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)}
+    $groups=New-WindowsNameMap -InferredTitle:(-not $auto)
+    $pathComparer=[OptiMiyoo.MediaTitleComparer]::Literal
+    $lastArchivePath=$null;$lastArchiveRelative=$null;$lastArchiveIdentity=$null
     foreach ($item in $Items) {
-        $full=[IO.Path]::GetFullPath($item.InputPath)
-        if (-not $full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {throw 'Conversion source leaves SRC.'}
-        $relative=$full.Substring($prefix.Length).Replace('\','/');$archive=$item.Type -eq 'Zip'
-        if ($auto) {
-            # Preserving the layout needs no inference from disk labels. Each
-            # loose input keeps its own path; each ZIP remains one container.
-            Assert-ConversionRelativeName $relative
-            foreach ($part in $relative.Split('/')) {if ($part.StartsWith('.')) {throw 'A game or collection name starts with a dot; rename the input.'}}
-            $identity=[pscustomobject]@{Stem=$relative;Tag='';Error=''}
-        } else {$identity=Get-ConversionGameIdentity $relative $archive}
+        $archive=$item.Type -eq 'Zip'
+        if ($archive -and $lastArchiveIdentity -and [string]::Equals($item.InputPath,$lastArchivePath,[StringComparison]::Ordinal)) {
+            # An archive's entries share one input path. Its validated name
+            # can be reused without folding a distinct Windows spelling.
+            $relative=$lastArchiveRelative
+            $identity=$lastArchiveIdentity
+        } else {
+            $full=[IO.Path]::GetFullPath($item.InputPath)
+            if (-not $full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {throw 'Conversion source leaves SRC.'}
+            $relative=$full.Substring($prefix.Length).Replace('\','/')
+            if ($auto) {
+                # Preserving the layout needs no inference from disk labels. Each
+                # loose input keeps its own path; each ZIP remains one container.
+                Assert-ConversionRelativeName $relative
+                foreach ($part in $relative.Split('/')) {if ($part.StartsWith('.')) {throw 'A game or collection name starts with a dot; rename the input.'}}
+                $identity=[pscustomobject]@{Stem=$relative;Tag='';Error=''}
+            } else {$identity=Get-ConversionGameIdentity $relative $archive}
+            if ($archive) {
+                $lastArchivePath=$item.InputPath
+                $lastArchiveRelative=$relative
+                $lastArchiveIdentity=$identity
+            }
+        }
         $key='files:'+ $identity.Stem;if ($archive) {$key='zip:'+$relative}
         if (-not $groups.ContainsKey($key)) {
             if ($groups.Count -ge 20000) {throw 'Conversion batch exceeds the game limit.'}
@@ -213,10 +220,15 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             $groups[$key]=[pscustomobject]@{Source=$source;SourceKey=$key;Stem=$identity.Stem;Items=(New-Object 'System.Collections.Generic.List[object]');Paths=@();Error=$identity.Error;SourceBlockReason='';Plan=$null}
         }
         $group=$groups[$key]
-        # PowerShell's linguistic keys can equate distinct Unicode path names.
+        # An invariant title match can include distinct Windows spellings.
         # Retain every input in the failed group so none can be published or removed.
-        if (-not [StringComparer]::OrdinalIgnoreCase.Equals($group.SourceKey,$key)) {
+        if ([OptiMiyoo.MediaTitleComparer]::Literal.Compare($group.SourceKey,$key) -ne 0) {
             $group.Error='Ambiguous game names: rename inputs that differ only in Unicode spelling.'
+        } elseif (-not $archive -and -not $auto -and [StringComparer]::Ordinal.Compare($identity.Stem,$group.Stem) -lt 0) {
+            # Keep one original spelling without relying on the edition's input sort.
+            $group.Stem=$identity.Stem
+            $group.Source=$identity.Stem
+            $group.SourceKey=$key
         }
         $item | Add-Member NoteProperty DiskTag $identity.Tag -Force
         if ($item.PSObject.Properties['Error'] -and $item.Error) {$group.Error=$item.Error}
@@ -228,9 +240,15 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         $group.Items=@($group.Items | Sort-Object Name)
         # Reporting and source ownership need every distinct native spelling,
         # including inputs in a conservatively refused inferred-title group.
-        $sourcePaths=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-        $group.Paths=@($group.Items | ForEach-Object {$_.InputPath} | Sort-Object | Where-Object {$sourcePaths.Add($_)})
-        $names=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$tags=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        if ($group.Items.Count -eq 1) {
+            $group.Paths=@($group.Items[0].InputPath)
+        } else {
+            $distinctSources=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $literalSources=@(foreach($item in $group.Items){if($distinctSources.Add($item.InputPath)){$item.InputPath}})
+            $sourcePaths=[Collections.Generic.SortedSet[string]]::new($pathComparer)
+            $group.Paths=@($literalSources | Sort-Object | Where-Object {$sourcePaths.Add($_)})
+        }
+        $names=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer);$tags=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($item in $group.Items) {
             try {
                 Assert-ConversionRelativeName $item.Name
@@ -258,15 +276,19 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         $writes=New-Object 'System.Collections.Generic.List[object]'
         if ($loose) {
             $parent=([string][IO.Path]::GetDirectoryName($group.Stem)).Replace('\','/')
+            $firstDisk=$null
             foreach ($item in $group.Items) {
                 $name=$item.Name;if ($parent) {$name=$parent+'/'+$name}
                 $writes.Add([pscustomobject]@{Name=$name;Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $name));Folder=$false;Role='Data';MemberName=$item.Name})
+                if ($item.Media -and $null -eq $firstDisk) {$firstDisk=$name}
             }
-            if ($writes.Count) {$relativeData=$writes[0].Name}
+            # Report a disk path even when a companion sorts before every disk.
+            if ($null -ne $firstDisk) {$relativeData=$firstDisk}
+            elseif ($writes.Count) {$relativeData=$writes[0].Name}
         } else {$writes.Add([pscustomobject]@{Name=$relativeData;Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $relativeData));Folder=$folder;Role='Data';MemberName=$null})}
         $group.Plan=[pscustomobject]@{Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $relativeData));RelativeData=$relativeData;LooseFiles=$loose;DataWrites=$writes.ToArray()}
     }
-    $owners=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $owners=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer)
     foreach ($group in $result) {
         # Skipped or invalid inputs cannot write outputs or claim their paths.
         if ($group.Error) {continue}
@@ -276,7 +298,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
     }
     # Keep the latest event per path, then visit each owner list once. Repeated
     # descendants must not repeatedly traverse every owner of a shared parent.
-    $marks=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$markState=[pscustomobject]@{Sequence=0L}
+    $marks=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer);$markState=[pscustomobject]@{Sequence=0L}
     $markOwners={param([string]$Path,[string]$Reason)
         $markState.Sequence++
         $marks[$Path]=[pscustomobject]@{Owners=$owners[$Path];Sequence=$markState.Sequence;Message=$Reason}
@@ -292,7 +314,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             $parent=[IO.Path]::GetDirectoryName($parent)
         }
     }
-    $latest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $latest=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer)
     foreach($mark in $marks.Values){
         foreach($group in $mark.Owners){
             if(-not $latest.ContainsKey($group.SourceKey) -or $mark.Sequence -gt $latest[$group.SourceKey].Sequence){
@@ -318,8 +340,14 @@ function New-ConversionDescriptorCache([string]$Root) {
 }
 
 function Clear-ConversionDescriptorCache($Cache) {
-    foreach($entry in @($Cache.Entries.Values)){$entry.Lease.Dispose()}
-    $Cache.Entries.Clear();$Cache.Characters=0L
+    $failure=$null
+    try {
+        foreach($entry in $Cache.Entries.Values){
+            try {$entry.Lease.Dispose()}
+            catch {if($null -eq $failure){$failure=$_}}
+        }
+    } finally {$Cache.Entries.Clear();$Cache.Characters=0L}
+    if($failure){throw $failure}
 }
 
 function Close-ConversionDescriptorCache($Cache) {
@@ -401,9 +429,7 @@ function Get-ConversionCueDependencies([string]$Path,[string]$Root,$DescriptorCa
 
 function Assert-ConversionGroupOwnership($Group,[string]$DestinationRoot,$DescriptorCache=$null,[switch]$ProtectedPublication,[object[]]$CapturedTargets=@(),[object[]]$PrivateTargets=@()) {
     $root=[IO.Path]::GetFullPath($DestinationRoot).TrimEnd('\','/')
-    # Ownership follows Windows filename identity, not linguistic equivalence.
-    $names=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $directories=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $names=$null;$directories=$null
     if($DescriptorCache -and ($DescriptorCache.Closed -or -not $DescriptorCache.Root.Equals($root,[StringComparison]::OrdinalIgnoreCase))){throw 'Conversion descriptor cache is closed or belongs to another output root.'}
     $targets=[pscustomobject]@{Exact=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Folders=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))}
     $checkedWrites=@($Group.Plan.DataWrites);$referenceTargets=$checkedWrites;$privatePaths=$null
@@ -416,16 +442,25 @@ function Assert-ConversionGroupOwnership($Group,[string]$DestinationRoot,$Descri
         foreach($private in $PrivateTargets){[void]$privatePaths.Exact.Add($private.Destination);if($private.Folder){[void]$privatePaths.Folders.Add($private.Destination)}}
     }
     foreach($write in (Get-SourcePolicyPublicationTargets $referenceTargets)){[void]$targets.Exact.Add($write.Destination);if($write.Folder){[void]$targets.Folders.Add($write.Destination)}}
-    foreach ($item in $Group.Items) {
-        [void]$names.Add($item.Name);$parent=([string][IO.Path]::GetDirectoryName($item.Name)).Replace('\','/')
-        while ($parent) {[void]$directories.Add($parent);$parent=([string][IO.Path]::GetDirectoryName($parent)).Replace('\','/')}
-    }
     foreach ($write in $checkedWrites) {
         if (-not $write.Destination.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) {throw 'Conversion output leaves DST.'}
         Assert-PlainOutputParents $write.Destination $DestinationRoot
         if (-not (Test-Path -LiteralPath $write.Destination)) {continue}
         $existing=Get-Item -LiteralPath $write.Destination -Force
         if (($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or [bool]$existing.PSIsContainer -ne [bool]$write.Folder) {throw 'Existing output is a link or has the wrong type; it was kept.'}
+        if ($null -eq $names -and ($write.Folder -or -not $Group.Plan.LooseFiles)) {
+            # Only an existing folder or archive needs its allowed member tree.
+            # Use Windows filename identity and keep the foreign-reference scan independent.
+            $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($item in $Group.Items) {
+                [void]$names.Add($item.Name)
+                $parent=([string][IO.Path]::GetDirectoryName($item.Name)).Replace('\','/')
+                while ($parent -and $directories.Add($parent)) {
+                    $parent=([string][IO.Path]::GetDirectoryName($parent)).Replace('\','/')
+                }
+            }
+        }
         if ($write.Folder) {
             $prefix=$existing.FullName.TrimEnd('\','/')+'\';$pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($existing.FullName);$count=0
             while ($pending.Count) {foreach ($entry in @(Get-ChildItem -LiteralPath $pending.Pop() -Force)) {
@@ -449,53 +484,72 @@ function Assert-ConversionGroupOwnership($Group,[string]$DestinationRoot,$Descri
     }
     # Converting cannot replace an image already owned by a playlist.
     $pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($root);$count=0
-    while ($pending.Count) {foreach ($entry in @(Get-ChildItem -LiteralPath $pending.Pop() -Force)) {
-        if (++$count -gt 100000) {throw 'Output ownership inspection exceeds its entry limit.'}
-        if($privatePaths -and (Test-ConversionReferenceTarget $entry.FullName $privatePaths)){continue}
-        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'An output link prevents checking playlist ownership.'}
-        if ($entry.PSIsContainer) {$pending.Push($entry.FullName);continue}
-        if($entry.Extension -eq '.cue'){
-            # A standalone game descriptor owns its tracks even without an M3U.
-            # Only descriptors replaced by this exact output set are exempt.
-            if(Test-ConversionReferenceTarget $entry.FullName $targets){continue}
-            foreach($reference in @(Get-ConversionCueDependencies $entry.FullName $DestinationRoot $DescriptorCache -RequireHeld:$ProtectedPublication)){
-                if(Test-ConversionReferenceTarget $reference $targets){throw 'An existing CUE uses this conversion output; use a separate DST.'}
-            }
-            continue
-        }
-        if ($entry.Extension -notin '.m3u','.m3u8') {continue}
-        # A descriptor supplied by this exact output set is replaced with it.
-        if(Test-ConversionReferenceTarget $entry.FullName $targets){continue}
-        $utf8Preamble=$false
-        $text=Read-ConversionDescriptorText $entry.FullName $DestinationRoot 'Existing playlist' $DescriptorCache -RequireHeld:$ProtectedPublication -Utf8Preamble ([ref]$utf8Preamble)
-        $referenceBudget=New-OptiPlaylistReferenceBudget;$lineNumber=0
-        foreach ($line in @($text -split '\r\n|\r|\n')) {
-            $literalPreamble=$utf8Preamble -and $lineNumber -eq 0;$lineNumber++
-            foreach($candidate in (Get-OptiPlaylistGuardCandidates -Reference $line -Budget $referenceBudget -Utf8Preamble:$literalPreamble)) {
-                $reference=$candidate.Replace('/','\')
-                if($reference.StartsWith('\\?\',[StringComparison]::Ordinal) -or $reference.StartsWith('\\.\',[StringComparison]::Ordinal)){throw 'An existing playlist has an unsupported device path; output kept.'}
-                $colon=$reference.IndexOf(':');if($colon -ge 0 -and ($colon -ne 1 -or $reference.IndexOf(':',2) -ge 0)){throw 'An existing playlist has an unsupported stream or path syntax; output kept.'}
-                if($reference.StartsWith('\',[StringComparison]::Ordinal) -and -not $reference.StartsWith('\\',[StringComparison]::Ordinal)){$reference=[IO.Path]::Combine([IO.Path]::GetPathRoot($entry.DirectoryName),$reference.TrimStart('\'))}
-                elseif(-not [IO.Path]::IsPathRooted($reference)){$reference=[IO.Path]::Combine($entry.DirectoryName,$reference)}
-                $reference=[IO.Path]::GetFullPath($reference)
-                $references=New-Object 'System.Collections.Generic.List[string]';$references.Add($reference)
-                if ([IO.Path]::GetExtension($reference) -ieq '.cue') {
-                    if(-not $reference.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'An existing playlist references a CUE outside DST. Output left alone; use a separate DST.'}
-                    # An ordinary ZIP#Disc.cue reference is not itself a CUE file.
-                    # Follow a literal interpretation only when it exists in DST.
-                    if(Test-Path -LiteralPath $reference){foreach($track in @(Get-ConversionCueDependencies $reference $DestinationRoot $DescriptorCache -RequireHeld:$ProtectedPublication)){$references.Add($track)}}
+    while ($pending.Count) {
+        $directory=[IO.DirectoryInfo]::new($pending.Pop())
+        # Keep the provider's directory-first order, including hidden/system
+        # entries, while processing each entry without first building an array.
+        foreach ($directoriesOnly in $true,$false) {
+            if ($directoriesOnly) {$entries=$directory.EnumerateDirectories()}
+            else {$entries=$directory.EnumerateFiles()}
+            $iterator=$entries.GetEnumerator()
+            try {
+                while ($iterator.MoveNext()) {
+                    $entry=$iterator.Current
+                    if (++$count -gt 100000) {throw 'Output ownership inspection exceeds its entry limit.'}
+                    if($privatePaths -and (Test-ConversionReferenceTarget $entry.FullName $privatePaths)){continue}
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'An output link prevents checking playlist ownership.'}
+                    if ($directoriesOnly) {$pending.Push($entry.FullName);continue}
+                    if($entry.Extension -eq '.cue'){
+                        # A standalone game descriptor owns its tracks even without an M3U.
+                        # Only descriptors replaced by this exact output set are exempt.
+                        if(Test-ConversionReferenceTarget $entry.FullName $targets){continue}
+                        foreach($reference in @(Get-ConversionCueDependencies $entry.FullName $DestinationRoot $DescriptorCache -RequireHeld:$ProtectedPublication)){
+                            if(Test-ConversionReferenceTarget $reference $targets){throw 'An existing CUE uses this conversion output; use a separate DST.'}
+                        }
+                        continue
+                    }
+                    if ($entry.Extension -notin '.m3u','.m3u8') {continue}
+                    # A descriptor supplied by this exact output set is replaced with it.
+                    if(Test-ConversionReferenceTarget $entry.FullName $targets){continue}
+                    $utf8Preamble=$false
+                    $text=Read-ConversionDescriptorText $entry.FullName $DestinationRoot 'Existing playlist' $DescriptorCache -RequireHeld:$ProtectedPublication -Utf8Preamble ([ref]$utf8Preamble)
+                    $referenceBudget=New-OptiPlaylistReferenceBudget;$lineNumber=0
+                    foreach ($line in @($text -split '\r\n|\r|\n')) {
+                        $literalPreamble=$utf8Preamble -and $lineNumber -eq 0;$lineNumber++
+                        foreach($candidate in (Get-OptiPlaylistGuardCandidates -Reference $line -Budget $referenceBudget -Utf8Preamble:$literalPreamble)) {
+                            $reference=$candidate.Replace('/','\')
+                            if($reference.StartsWith('\\?\',[StringComparison]::Ordinal) -or $reference.StartsWith('\\.\',[StringComparison]::Ordinal)){throw 'An existing playlist has an unsupported device path; output kept.'}
+                            $colon=$reference.IndexOf(':');if($colon -ge 0 -and ($colon -ne 1 -or $reference.IndexOf(':',2) -ge 0)){throw 'An existing playlist has an unsupported stream or path syntax; output kept.'}
+                            if($reference.StartsWith('\',[StringComparison]::Ordinal) -and -not $reference.StartsWith('\\',[StringComparison]::Ordinal)){$reference=[IO.Path]::Combine([IO.Path]::GetPathRoot($entry.DirectoryName),$reference.TrimStart('\'))}
+                            elseif(-not [IO.Path]::IsPathRooted($reference)){$reference=[IO.Path]::Combine($entry.DirectoryName,$reference)}
+                            $reference=[IO.Path]::GetFullPath($reference)
+                            $references=New-Object 'System.Collections.Generic.List[string]';$references.Add($reference)
+                            if ([IO.Path]::GetExtension($reference) -ieq '.cue') {
+                                if(-not $reference.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'An existing playlist references a CUE outside DST. Output left alone; use a separate DST.'}
+                                # An ordinary ZIP#Disc.cue reference is not itself a CUE file.
+                                # Follow a literal interpretation only when it exists in DST.
+                                if(Test-Path -LiteralPath $reference){foreach($track in @(Get-ConversionCueDependencies $reference $DestinationRoot $DescriptorCache -RequireHeld:$ProtectedPublication)){$references.Add($track)}}
+                            }
+                            foreach ($owned in $references) {if(Test-ConversionReferenceTarget $owned $targets){throw 'An existing playlist uses this conversion output; use a separate DST.'}}
+                        }
+                    }
                 }
-                foreach ($owned in $references) {if(Test-ConversionReferenceTarget $owned $targets){throw 'An existing playlist uses this conversion output; use a separate DST.'}}
-            }
+            } finally {$iterator.Dispose()}
         }
-    }}
+    }
 }
 
 function New-ConversionArchive([string]$Directory,[string]$Destination) {
     $prefix=$Directory.TrimEnd('\','/')+'\';$expected=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $zip=[IO.Compression.ZipFile]::Open($Destination,[IO.Compression.ZipArchiveMode]::Create)
     try {foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force | Sort-Object FullName)) {
         $name=$file.FullName.Substring($prefix.Length).Replace('\','/');Assert-ConversionRelativeName $name
+        # VICE needs explicit parents ahead of their members for ZIP playlists.
+        for ($slash=$name.IndexOf([char]'/');$slash -ge 0;$slash=$name.IndexOf([char]'/',$slash+1)) {
+            $directoryEntry=$name.Substring(0,$slash+1)
+            if ($directories.Add($directoryEntry)) {[void]$zip.CreateEntry($directoryEntry)}
+        }
         $entry=$zip.CreateEntry($name,[IO.Compression.CompressionLevel]::Optimal);$input=$null;$output=$null
         try {$input=$file.OpenRead();$output=$entry.Open();$input.CopyTo($output)} finally {try {if ($output) {$output.Dispose()}} finally {if ($input) {$input.Dispose()}}}
         $expected[$name]=[pscustomobject]@{Hash=(Get-SourcePolicyHash $file.FullName);Length=$file.Length}
@@ -506,6 +560,19 @@ function New-ConversionArchive([string]$Directory,[string]$Destination) {
         if ($actual.Count -ne $expected.Count) {throw 'Converted ZIP member count changed.'}
         foreach ($name in $expected.Keys) {if (-not $actual.ContainsKey($name) -or $actual[$name].Hash -ne $expected[$name].Hash -or $actual[$name].Length -ne $expected[$name].Length) {throw 'Converted ZIP failed content verification.'}}
     } finally {$archive.Dispose()}
+}
+
+function Remove-ConversionScratchDirectory([string]$Path,[string]$Root,[string]$Identity) {
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            Remove-SourcePolicyOwnedPath -Path $Path -Root $Root -Identity $Identity -MaximumEntries 400005
+        }
+    } catch {
+        # The cleanup and its warning must leave the published result or the
+        # primary error intact. Later owned scratch directories still close.
+        try {Write-Notice 'WARNING' ('Could not remove temporary conversion folder '+$Path+'. '+$_.Exception.Message)}
+        catch {}
+    }
 }
 
 function Save-ConversionGroup($Group,[string]$ConvertedDirectory,[string]$DestinationRoot,[bool]$Overwrite,$DescriptorCache=$null,$OutputLocks=$null) {
@@ -574,10 +641,14 @@ function Save-ConversionGroup($Group,[string]$ConvertedDirectory,[string]$Destin
         throw $message
     } finally {
         try {
-        if(-not $locksTransferred -and $locks){foreach($lock in $locks){$lock.Dispose()}}
-        Reset-ConversionDescriptorCacheTargets $DescriptorCache @($staged | ForEach-Object {[pscustomobject]@{Destination=$_.Container;Folder=$true}})
-        foreach ($parent in $parents) {$parent.Dispose()}
-        foreach ($output in $staged) {if (-not $output.Preserve -and $output.Identity -and (Test-Path -LiteralPath $output.Container)) {Remove-SourcePolicyOwnedPath -Path $output.Container -Root $DestinationRoot -Identity $output.Identity -MaximumEntries 400005}}
+            if(-not $locksTransferred -and $locks){foreach($lock in $locks){$lock.Dispose()}}
+            Reset-ConversionDescriptorCacheTargets $DescriptorCache @($staged | ForEach-Object {[pscustomobject]@{Destination=$_.Container;Folder=$true}})
+            foreach ($parent in $parents) {$parent.Dispose()}
+            foreach ($output in $staged) {
+                if (-not $output.Preserve -and $output.Identity) {
+                    Remove-ConversionScratchDirectory $output.Container $DestinationRoot $output.Identity
+                }
+            }
         } finally {if($ownsCache){Close-ConversionDescriptorCache $DescriptorCache}}
     }
 }
@@ -589,6 +660,7 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
     $script:Total=$Groups.Count;$script:Processed=0;$script:Ok=0;$script:Skipped=0;$script:Failed=0
     $descriptorCache=New-ConversionDescriptorCache $destinationRoot
     try {
+    Complete-PreparationProgress
     foreach ($group in $Groups) {
         Set-ApplicationCurrentJob $group.SourceKey
         $script:UiGame=$group.Source;$script:UiLastStage=''
@@ -650,7 +722,7 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
             foreach ($lease in $leases) {$lease.Dispose()}
             foreach ($lock in $outputLocks) {$lock.Dispose()}
             if ($tempLease) {$tempLease.Dispose()}
-            if ($tempOwned -and $tempIdentity -and (Test-Path -LiteralPath $temp)) {Remove-SourcePolicyOwnedPath -Path $temp -Root (Get-OptiScratchRoot) -Identity $tempIdentity -MaximumEntries 400005}
+            if ($tempOwned -and $tempIdentity) {Remove-ConversionScratchDirectory $temp (Get-OptiScratchRoot) $tempIdentity}
             $script:Processed++
         }
     }

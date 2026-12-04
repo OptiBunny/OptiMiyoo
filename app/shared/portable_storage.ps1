@@ -75,8 +75,16 @@ function Close-OptiPortableTempScope($Scope) {
     try {if ($Scope.Lease) {$Scope.Lease.Dispose();$Scope.Lease=$null}}
     finally {
         if ($Scope.Changed) {
-            [Environment]::SetEnvironmentVariable('TEMP',$Scope.Temp,'Process')
-            [Environment]::SetEnvironmentVariable('TMP',$Scope.Tmp,'Process')
+            foreach ($name in 'TEMP','TMP') {
+                $previous=$Scope.$name
+                if ($null -eq $previous) {
+                    # PowerShell can coerce null to an empty string, which newer
+                    # runtimes preserve as a value instead of removing the entry.
+                    [Environment]::SetEnvironmentVariable($name,[Management.Automation.Language.NullString]::Value,'Process')
+                } else {
+                    [Environment]::SetEnvironmentVariable($name,$previous,'Process')
+                }
+            }
         }
     }
 }

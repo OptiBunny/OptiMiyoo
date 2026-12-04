@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-ApplicationWorker)) {
     exit (Enter-ApplicationHost -ApplicationRoot (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -Entry C64 -Arguments $PSBoundParameters)
 }
-$script:AppVersion = '0.9.0'
+$script:AppVersion = if ($optiInstalledVersion) {$optiInstalledVersion}else{'0.9.0'}
 
 $ScriptDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $NibConv = Join-Path $ScriptDir 'C64/tools/nibconv.exe'
@@ -33,8 +33,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 Initialize-NativeTextCapture
 
 function Invoke-C64ExplicitOutputs([string]$Root,[string]$Storage,[string]$SourcePolicy,[string]$Existing) {
-    $groups=@(Get-ConversionSourceGroups (Join-Path $Root 'SRC') (Join-Path $Root 'DST') $Storage 'C64')
     Show-ConversionStart 'Commodore 64 / NIB/NBZ -> G64'
+    $groups=@(Get-ConversionSourceGroups (Join-Path $Root 'SRC') (Join-Path $Root 'DST') $Storage 'C64')
     Invoke-ConversionGroupBatch $groups $Root $SourcePolicy $Existing {
         param($item,$source,$target,$temp,$index,$count)
         if ($item.Converter -eq 'Nib') {
@@ -52,7 +52,7 @@ function Invoke-C64ExplicitOutputs([string]$Root,[string]$Storage,[string]$Sourc
 
 function Format-Duration([double]$Seconds) {
     if ($Seconds -lt 0 -or [double]::IsInfinity($Seconds)) { return 'calculating...' }
-    $span = [TimeSpan]::FromSeconds([Math]::Max(0, $Seconds))
+    $span = [TimeSpan]::FromSeconds([Math]::Floor($Seconds))
     return ('{0:00}:{1:00}:{2:00}' -f [Math]::Floor($span.TotalHours), $span.Minutes, $span.Seconds)
 }
 
@@ -93,9 +93,9 @@ function Assert-G64([string]$Path,[IO.Stream]$InputStream=$null) {
         $maxLength = [int]$reader.ReadUInt16()
         $dataStart = 12 + 8 * $tracks
         if ($tracks -eq 0 -or $stream.Length -lt $dataStart) { throw 'Truncated G64 tables.' }
-        $offsets = @(); $speeds = @()
-        for ($i = 0; $i -lt $tracks; $i++) { $offsets += $reader.ReadUInt32() }
-        for ($i = 0; $i -lt $tracks; $i++) { $speeds += $reader.ReadUInt32() }
+        $offsets = [uint32[]]::new($tracks); $speeds = [uint32[]]::new($tracks)
+        for ($i = 0; $i -lt $tracks; $i++) { $offsets[$i] = $reader.ReadUInt32() }
+        for ($i = 0; $i -lt $tracks; $i++) { $speeds[$i] = $reader.ReadUInt32() }
         for ($i = 0; $i -lt $tracks; $i++) {
             if ($offsets[$i] -eq 0) { continue }
             if ($offsets[$i] -lt $dataStart -or ($offsets[$i] + 2) -gt $stream.Length) { throw 'Invalid G64 track offset.' }
@@ -112,8 +112,9 @@ function Invoke-NibConversion([string]$InputPath, [string]$OutputPath, [int]$Ind
     $capture = New-NativeNibCapture $NibConv $InputPath $OutputPath
     $phase = 'Starting'; $trackDetail = 'waiting for nibconv output'
     $conversionProblem = $null
-    $diskClock = [Diagnostics.Stopwatch]::StartNew()
+    $failed = $false
     try {
+        $diskClock = [Diagnostics.Stopwatch]::StartNew()
         do {
             $finished = $capture.Child.HasExited
             if (-not $finished -and $diskClock.Elapsed.TotalSeconds -gt 120) {throw 'nibconv exceeded its 120-second time limit. Original kept.'}
@@ -145,7 +146,13 @@ function Invoke-NibConversion([string]$InputPath, [string]$OutputPath, [int]$Ind
         Assert-G64 $OutputPath
         Show-Progress 'Converting disk images' `
             ('Disk {0}/{1} complete: {2}' -f ($Index + 1), $Count, $DisplayName) 100 -Force
-    } finally { $capture.Dispose() }
+    } catch {
+        $failed = $true
+        throw
+    } finally {
+        # Retain the primary conversion error if stopping the capture also fails.
+        try {$capture.Dispose()} catch {if (-not $failed) {throw}}
+    }
 }
 
 function Assert-PlainOutputParents([string]$Path, [string]$Root) {

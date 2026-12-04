@@ -1,15 +1,20 @@
 ﻿#requires -Version 5.1
 param([string]$Root,[switch]$CurrentTerminal,[switch]$NoAnimation)
 $ErrorActionPreference='Stop'
-$env:PSModuleAnalysisCachePath='NUL'
-. (Join-Path $PSScriptRoot 'runtime/application_entry.ps1')
 
 function New-OptiTerminalCommand([string]$EntryPoint,[string]$Root,[switch]$NoAnimation) {
     # Keep paths out of Windows Terminal's semicolon-delimited command syntax.
     $application=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $EntryPoint))
-    $command="`$ErrorActionPreference='Stop'; `$env:PSModuleAnalysisCachePath='NUL'; Set-Location -LiteralPath '"+$application.Replace("'","''")+"'; & '"+$EntryPoint.Replace("'","''")+"' -DisplayEffect CRT"
+    # PowerShell treats typographic apostrophes as quotes too.
+    $quoting=[Management.Automation.Language.CodeGeneration]
+    $applicationPath=$quoting::EscapeSingleQuotedStringContent($application)
+    $entryPath=$quoting::EscapeSingleQuotedStringContent($EntryPoint)
+    $command="`$ErrorActionPreference='Stop'; `$env:PSModuleAnalysisCachePath='NUL'; Set-Location -LiteralPath '$applicationPath'; & '$entryPath' -DisplayEffect CRT"
     if ($NoAnimation) {$command+=' -NoAnimation'}
-    if ($Root) {$command+=" -Root '"+$Root.Replace("'","''")+"'"}
+    if ($Root) {
+        $rootPath=$quoting::EscapeSingleQuotedStringContent($Root)
+        $command+=" -Root '$rootPath'"
+    }
     $command+='; exit $LASTEXITCODE'
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
 }
@@ -92,12 +97,19 @@ function Start-OptiTerminalWindow([string]$EntryPoint,[string]$Root,[switch]$NoA
     }
 }
 
-$entryPoint=Join-Path $PSScriptRoot 'playlists/make_playlists.ps1'
-$interactive=($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected)
-# Default-console handoff does not set WT_SESSION. Reuse a capable current
-# host instead of leaving an exited launcher window behind during startup.
-if ($interactive -and -not $CurrentTerminal -and -not $Host.UI.SupportsVirtualTerminal -and (Start-OptiTerminalWindow $entryPoint $Root -NoAnimation:$NoAnimation)) {exit 0}
-$parameters=@{DisplayEffect='CRT';NoAnimation=[bool]$NoAnimation}
-if ($Root) {$parameters.Root=$Root}
-& $entryPoint @parameters
-exit $LASTEXITCODE
+$previousModuleCache=$env:PSModuleAnalysisCachePath
+try {
+    $env:PSModuleAnalysisCachePath='NUL'
+    . (Join-Path $PSScriptRoot 'runtime/application_entry.ps1')
+    $entryPoint=Join-Path $PSScriptRoot 'playlists/make_playlists.ps1'
+    $interactive=($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected)
+    # Default-console handoff does not set WT_SESSION. Reuse a capable current
+    # host instead of leaving an exited launcher window behind during startup.
+    if ($interactive -and -not $CurrentTerminal -and -not $Host.UI.SupportsVirtualTerminal -and (Start-OptiTerminalWindow $entryPoint $Root -NoAnimation:$NoAnimation)) {exit 0}
+    $parameters=@{DisplayEffect='CRT';NoAnimation=[bool]$NoAnimation}
+    if ($Root) {$parameters.Root=$Root}
+    & $entryPoint @parameters
+    exit $LASTEXITCODE
+} finally {
+    $env:PSModuleAnalysisCachePath=$previousModuleCache
+}

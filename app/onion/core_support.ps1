@@ -199,17 +199,26 @@ function Assert-PlainOnionPath([string]$Path,[string]$Root) {
     }
 }
 
-function Read-OptiBoundedText([IO.Stream]$Stream,[int]$MaximumBytes,[string]$Description,[long]$ExpectedLength=-1,$Utf8Preamble=$null) {
+function Read-OptiBoundedText([IO.Stream]$Stream,[int]$MaximumBytes,[string]$Description,[long]$ExpectedLength=-1,$Utf8Preamble=$null,$HasPreamble=$null) {
     if($null -ne $Utf8Preamble -and $Utf8Preamble -isnot [Management.Automation.PSReference]){throw 'UTF-8 preamble metadata requires a caller-owned reference.'}
     if($null -ne $Utf8Preamble){$Utf8Preamble.Value=$false}
+    if($null -ne $HasPreamble -and $HasPreamble -isnot [Management.Automation.PSReference]){throw 'Preamble metadata requires a caller-owned reference.'}
+    if($null -ne $HasPreamble){$HasPreamble.Value=$false}
     if ($MaximumBytes -lt 1) {throw 'Invalid text size limit.'}
     if ($ExpectedLength -gt $MaximumBytes -or ($Stream.CanSeek -and $Stream.Length-$Stream.Position -gt $MaximumBytes)) {
         throw ($Description+' exceeds its supported text size limit.')
     }
     $memory=New-Object IO.MemoryStream
-    $buffer=New-Object byte[] 65536; [long]$total=0
+    # Most descriptors fit in one small read. Cap every read against the
+    # actual bytes left so a wrong declared size can't force extra inflation.
+    $bufferLength=65536
+    if($ExpectedLength -ge 0 -and $ExpectedLength -lt 4096){$bufferLength=4096}
+    $buffer=[byte[]]::new($bufferLength);[int]$total=0
     try {
-        while (($read=$Stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+        while ($true) {
+            $count=[int][Math]::Min([long]$buffer.Length,[long]$MaximumBytes-$total+1L)
+            $read=$Stream.Read($buffer,0,$count)
+            if($read -le 0){break}
             # Check actual bytes too: ZIP metadata can understate expanded data.
             if ($read -gt $MaximumBytes-$total) {throw ($Description+' exceeds its supported text size limit.')}
             $memory.Write($buffer,0,$read); $total+=$read
@@ -217,17 +226,17 @@ function Read-OptiBoundedText([IO.Stream]$Stream,[int]$MaximumBytes,[string]$Des
         if ($ExpectedLength -ge 0 -and $total -ne $ExpectedLength) {throw ($Description+' text length does not match its declared size.')}
         # Invalid bytes must not become replacement characters that identify a
         # different native file. Select BOM encodings with strict fallbacks too.
-        $bytes=$memory.ToArray();$offset=0;$encoding=New-Object Text.UTF8Encoding($false,$true)
-        if($bytes.Length -ge 4 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254 -and $bytes[2] -eq 0 -and $bytes[3] -eq 0){$encoding=New-Object Text.UTF32Encoding($false,$false,$true);$offset=4}
-        elseif($bytes.Length -ge 4 -and $bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 254 -and $bytes[3] -eq 255){$encoding=New-Object Text.UTF32Encoding($true,$false,$true);$offset=4}
-        elseif($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191){$offset=3}
-        elseif($bytes.Length -ge 2 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254){$encoding=New-Object Text.UnicodeEncoding($false,$false,$true);$offset=2}
-        elseif($bytes.Length -ge 2 -and $bytes[0] -eq 254 -and $bytes[1] -eq 255){$encoding=New-Object Text.UnicodeEncoding($true,$false,$true);$offset=2}
-        try{$text=$encoding.GetString($bytes,$offset,$bytes.Length-$offset)}
+        $bytes=$memory.GetBuffer();$offset=0;$encoding=New-Object Text.UTF8Encoding($false,$true)
+        if($total -ge 4 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254 -and $bytes[2] -eq 0 -and $bytes[3] -eq 0){$encoding=New-Object Text.UTF32Encoding($false,$false,$true);$offset=4}
+        elseif($total -ge 4 -and $bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 254 -and $bytes[3] -eq 255){$encoding=New-Object Text.UTF32Encoding($true,$false,$true);$offset=4}
+        elseif($total -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191){$offset=3}
+        elseif($total -ge 2 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254){$encoding=New-Object Text.UnicodeEncoding($false,$false,$true);$offset=2}
+        elseif($total -ge 2 -and $bytes[0] -eq 254 -and $bytes[1] -eq 255){$encoding=New-Object Text.UnicodeEncoding($true,$false,$true);$offset=2}
+        try{$text=$encoding.GetString($bytes,$offset,$total-$offset)}
         catch{throw ($Description+' contains invalid text encoding.')}
-        # A playlist consumer may treat the UTF-8 preamble as filename data.
-        # Preserve that provenance without changing ordinary decoded text.
+        # Preserve preamble provenance for consumers that read original bytes.
         if($null -ne $Utf8Preamble){$Utf8Preamble.Value=($offset -eq 3)}
+        if($null -ne $HasPreamble){$HasPreamble.Value=($offset -gt 0)}
         return $text
     } finally {$memory.Dispose()}
 }
@@ -242,13 +251,13 @@ function Open-OptiInputLease([string]$Path,[string]$Root) {
     return [OptiMiyoo.SourceRemovalLeaseV128]::OpenRead($Path)
 }
 
-function Read-OptiTextFile([string]$Path,[int]$MaximumBytes,[string]$Description,[string]$Root,$Utf8Preamble=$null) {
+function Read-OptiTextFile([string]$Path,[int]$MaximumBytes,[string]$Description,[string]$Root,$Utf8Preamble=$null,$HasPreamble=$null) {
     if($null -ne $Utf8Preamble -and $Utf8Preamble -isnot [Management.Automation.PSReference]){throw 'UTF-8 preamble metadata requires a caller-owned reference.'}
     $lease=$null; $stream=$null
     try {
         if ($Root) {$lease=Open-OptiInputLease $Path $Root; $stream=$lease.Stream}
         else {$stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)}
-        return Read-OptiBoundedText $stream $MaximumBytes $Description $stream.Length -Utf8Preamble $Utf8Preamble
+        return Read-OptiBoundedText $stream $MaximumBytes $Description $stream.Length -Utf8Preamble $Utf8Preamble -HasPreamble $HasPreamble
     } finally {if ($lease) {$lease.Dispose()} elseif ($stream) {$stream.Dispose()}}
 }
 
@@ -407,16 +416,33 @@ function Get-OnionExtensionValueSpan([string]$Raw) {
     return $target
 }
 
+function Test-OnionExtensionJson([string]$Encoded,[string]$Expected) {
+    # The token walk checks the whole document. Decode only the validated
+    # extension string so unrelated keys need not become PowerShell properties.
+    $value=(('{"extlist":"'+$Encoded+'"}') | ConvertFrom-Json -ErrorAction Stop).extlist
+    return ($value -is [string] -and [StringComparer]::Ordinal.Equals($value,$Expected))
+}
+
 function Get-OnionConfigExtensionData([byte[]]$Original) {
     if($Original.Length -gt 1048576){throw 'config.json exceeds the supported 1 MiB text limit.'}
     $utf8=New-Object Text.UTF8Encoding($false,$true);$raw=$utf8.GetString($Original)
     $value=Get-OnionExtensionValueSpan $raw
-    $config=$raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
-    if($config.extlist -isnot [string] -or -not [StringComparer]::Ordinal.Equals($config.extlist,$value.Value)){throw 'SD config does not have a valid top-level extension list.'}
+    $encoded=$raw.Substring($value.Start,$value.End-$value.Start)
+    if(-not (Test-OnionExtensionJson $encoded $value.Value)){throw 'SD config does not have a valid top-level extension list.'}
     return [pscustomobject]@{Raw=$raw;Span=$value;Encoding=$utf8}
 }
 
-function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]$RemoveExtensions=@()) {
+function New-OnionFilterKeepException([string]$Kind) {
+    $message=switch -CaseSensitive ($Kind) {
+        'Unfiltered' {'No extension filter is set'}
+        'LastExtension' {'Removing these file types would clear the filter'}
+    }
+    $failure=[IO.InvalidDataException]::new($message)
+    $failure.Data['OptiMiyoo.OnionFilterKeep']=$Kind
+    return $failure
+}
+
+function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]$RemoveExtensions=@(),[ref]$OriginalAssessment) {
     # Only the extlist string contents may change. Retained tokens keep their
     # literal JSON spelling; launcher settings and unrelated bytes stay intact.
     $data=Get-OnionConfigExtensionData $Original
@@ -431,7 +457,14 @@ function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]
         if($remove.Contains($extension)){throw 'An SD file-list extension cannot be both added and removed.'}
     }
     $encoded=$raw.Substring($value.Start,$value.End-$value.Start);$retained=$encoded;$decoded=$value.Value
+    if($null -ne $OriginalAssessment){$OriginalAssessment.Value=Get-OnionExtensionListAssessment $decoded $Extensions}
+    # Onion uses an empty extlist for an unfiltered game list.
+    if($decoded.Length -eq 0 -and ($Extensions.Count -gt 0 -or $remove.Count -gt 0)){
+        throw (New-OnionFilterKeepException 'Unfiltered')
+    }
+    $keptExtension=$true
     if($remove.Count -gt 0) {
+        $keptExtension=$false
         $keptRaw=New-Object Text.StringBuilder;$keptValue=New-Object Text.StringBuilder
         # Skip complete JSON escapes before looking for the next separator.
         # A literal \\u007c is token text; an actual \u007c escape is a pipe.
@@ -446,6 +479,7 @@ function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]
                 # except the first, which no longer needs a leading separator.
                 if($kept -gt 0){[void]$keptRaw.Append($prefix);[void]$keptValue.Append('|')}
                 [void]$keptRaw.Append($token);[void]$keptValue.Append($tokenValue);$kept++
+                if($tokenValue.Length -gt 0){$keptExtension=$true}
             }
             if(-not $match.Success){break}
             $prefix=$match.Value;$start=$match.Index+$match.Length;$match=$match.NextMatch()
@@ -459,32 +493,47 @@ function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]
     $missing=@($Extensions | Where-Object {-not $existing.Contains($_)})
     if($missing.Count -eq 0 -and $retained -ceq $encoded){return ,$Original}
     $addition=$missing -join '|'
+    if($addition.Length -eq 0 -and -not $keptExtension){
+        throw (New-OnionFilterKeepException 'LastExtension')
+    }
     if($addition.Length -gt 0 -and $decoded.Length -gt 0){$addition='|'+$addition}
-    $updated=$raw.Remove($value.Start,$value.End-$value.Start).Insert($value.Start,$retained+$addition)
+    $replacement=$retained+$addition
+    $updated=$raw.Remove($value.Start,$value.End-$value.Start).Insert($value.Start,$replacement)
     $patched=$utf8.GetBytes($updated)
     if($patched.Length -gt 1048576){
         $sizeFailure=[IO.InvalidDataException]::new('Updated config.json exceeds the supported 1 MiB text limit.')
         $sizeFailure.Data['OptiMiyoo.SdConfigOutputLimit']=$true
         throw $sizeFailure
     }
-    $checked=$updated.TrimStart([char]0xFEFF) | ConvertFrom-Json
-    if(-not [StringComparer]::Ordinal.Equals($checked.extlist,($decoded+$addition))){throw 'SD extension-list patch did not change the intended top-level value.'}
+    if(-not (Test-OnionExtensionJson $replacement ($decoded+$addition))){throw 'SD extension-list patch did not change the intended top-level value.'}
     return ,$patched
 }
 
-function Get-OnionSetupExtensionState([byte[]]$Original,[string[]]$Extensions) {
-    $data=Get-OnionConfigExtensionData $Original
+function Get-OnionExtensionListAssessment([string]$ExtensionList,[string[]]$Extensions) {
     $requested=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach($extension in $Extensions){
         if($extension -cnotmatch '\A[A-Za-z0-9]+\z'){throw 'Invalid SD file-list extension.'}
         [void]$requested.Add($extension)
     }
+    if($ExtensionList.Length -eq 0){return [pscustomobject]@{State='Unfiltered';OffWouldClearFilter=$false}}
     $present=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach($extension in @($data.Span.Value -split '\|')){[void]$present.Add($extension)}
+    foreach($extension in @($ExtensionList -split '\|')){[void]$present.Add($extension)}
     $found=0;foreach($extension in $requested){if($present.Contains($extension)){$found++}}
-    if($found -eq 0){return 'Off'}
-    if($found -eq $requested.Count){return 'On'}
-    return 'Partial'
+    $state='Off'
+    $offWouldClearFilter=$false
+    if($found){
+        $state='Partial';if($found -eq $requested.Count){$state='On'}
+        $offWouldClearFilter=$true
+        foreach($extension in $present){
+            if($extension.Length -gt 0 -and -not $requested.Contains($extension)){$offWouldClearFilter=$false;break}
+        }
+    }
+    return [pscustomobject]@{State=$state;OffWouldClearFilter=$offWouldClearFilter}
+}
+
+function Get-OnionSetupExtensionState([byte[]]$Original,[string[]]$Extensions) {
+    $data=Get-OnionConfigExtensionData $Original
+    return (Get-OnionExtensionListAssessment $data.Span.Value $Extensions).State
 }
 
 function Get-OnionSetupProfiles([string]$CodeRoot=(Split-Path -Parent $PSScriptRoot)) {
@@ -508,7 +557,7 @@ function Get-OnionSetupSupport($Profile,[string]$SdRoot) {
     try {
         # Setup recognizes fixed system file-list additions. It does not assess
         # the user's launcher or whether an installed core can load those files.
-        $null=@(Get-OnionSetupExtensions $Profile)
+        $extensions=@(Get-OnionSetupExtensions $Profile)
         $result.ConfigPath=Join-Path (Join-Path (Join-Path $SdRoot 'Emu') $emuFolder) 'config.json'
         Assert-PlainOnionPath $result.ConfigPath $SdRoot
         if (-not (Test-Path -LiteralPath $result.ConfigPath -PathType Leaf)) {
@@ -518,8 +567,11 @@ function Get-OnionSetupSupport($Profile,[string]$SdRoot) {
         if ($lease.Stream.Length -gt 1MB) {throw 'config.json exceeds the supported 1 MiB text limit.'}
         $memory=New-Object IO.MemoryStream
         $lease.Stream.CopyTo($memory)
-        # Reuse the strict byte-level patch validation without adding anything.
-        $null=Get-OnionConfigPatch -Original $memory.ToArray() -Extensions @()
+        # Validate the current list without preparing or writing a change.
+        if((Get-OnionSetupExtensionState -Original $memory.ToArray() -Extensions $extensions) -ceq 'Unfiltered'){
+            $result.Status='UNAVAILABLE';$result.Reason=(New-OnionFilterKeepException 'Unfiltered').Message
+            return $result
+        }
         $result.CanBuild=$true;$result.Status='READY';$result.Reason='Installed config has a valid file-type list.'
     } catch {$result.Status='UNVERIFIED';$result.Reason=$_.Exception.Message}
     finally {try {if ($memory) {$memory.Dispose()}} finally {if ($lease) {$lease.Dispose()}}}

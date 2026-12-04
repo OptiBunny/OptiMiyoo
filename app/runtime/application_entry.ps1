@@ -122,8 +122,13 @@ function Complete-ApplicationCurrentJob {
 function Read-ApplicationOverwriteChoice {
     $context=$global:OptiMiyooApplicationContext
     if (-not $context.CurrentJob -or -not $context.CurrentJob.ConflictId) {throw 'Output conflict was not planned by the broker.'}
-    $reply=Invoke-ApplicationRpc -Operation Policy.Overwrite -Payload @{BatchId=$context.BatchId;ConflictId=$context.CurrentJob.ConflictId}
-    return @{Overwrite='Y';Skip='N';OverwriteAll='A';SkipAll='S'}[[string]$reply.Choice]
+    $clock=Get-Variable -Name Clock -Scope Script -ValueOnly -ErrorAction Ignore
+    $resumeClock=($clock -and $clock.IsRunning)
+    if ($resumeClock) {$clock.Stop()}
+    try {
+        $reply=Invoke-ApplicationRpc -Operation Policy.Overwrite -Payload @{BatchId=$context.BatchId;ConflictId=$context.CurrentJob.ConflictId}
+        return @{Overwrite='Y';Skip='N';OverwriteAll='A';SkipAll='S'}[[string]$reply.Choice]
+    } finally {if ($resumeClock) {$clock.Start()}}
 }
 
 function Set-ApplicationBatchContext($Batch) {

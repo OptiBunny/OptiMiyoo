@@ -27,6 +27,20 @@ function Get-SourcePolicyHash([string]$Path,[scriptblock]$Progress=$null) {
     }
 }
 
+function New-WindowsNameMap([switch]$InferredTitle) {
+    Initialize-SourcePolicyNative
+    $comparer=[OptiMiyoo.MediaTitleComparer]::Literal
+    if ($InferredTitle) {$comparer=[OptiMiyoo.MediaTitleComparer]::Inferred}
+    return ,([Collections.Generic.SortedDictionary[string,object]]::new($comparer))
+}
+
+function Test-WindowsOrdinalName([string]$Left,[string]$Right) {
+    if ($Left.Length -ne $Right.Length) {return $false}
+    if ([StringComparer]::Ordinal.Equals($Left,$Right)) {return $true}
+    Initialize-SourcePolicyNative
+    return ([OptiMiyoo.MediaTitleComparer]::Literal.Compare($Left,$Right) -eq 0)
+}
+
 # The deletion handle is also the verification handle. No pathname delete fallback.
 # API references: learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew
 # and nf-fileapi-setfileinformationbyhandle; FileDispositionInfo is available since Vista.
@@ -35,6 +49,9 @@ function Initialize-SourcePolicyNative {
     Add-OptiMiyooType -TypeDefinition @'
 using System;
 using System.IO;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -43,6 +60,58 @@ using System.Security.Cryptography;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 namespace OptiMiyoo {
+    // The host and worker can run different .NET versions on the same Windows
+    // system. Use one OS comparison table when identifying game titles.
+    public sealed class MediaTitleComparer : IComparer<string> {
+        public static readonly MediaTitleComparer Inferred = new MediaTitleComparer(false);
+        public static readonly MediaTitleComparer Literal = new MediaTitleComparer(true);
+        private const uint IgnoreCase = 1;
+        private const int Equal = 2;
+        private readonly bool ordinal;
+
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        private static extern int CompareStringOrdinal(string left, int leftLength, string right,
+            int rightLength, [MarshalAs(UnmanagedType.Bool)] bool ignoreCase);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        private static extern int CompareStringEx(string locale, uint flags, string left,
+            int leftLength, string right, int rightLength, IntPtr version, IntPtr reserved, IntPtr parameter);
+
+        private MediaTitleComparer(bool ordinal) { this.ordinal = ordinal; }
+
+        public int Compare(string left, string right) {
+            if (String.Equals(left, right, StringComparison.Ordinal)) return 0;
+            if (String.IsNullOrEmpty(left) || String.IsNullOrEmpty(right)) return StringComparer.Ordinal.Compare(left, right);
+            int result = ordinal
+                ? CompareStringOrdinal(left, left.Length, right, right.Length, true)
+                : CompareStringEx("", IgnoreCase, left, left.Length, right, right.Length,
+                    IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (result == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not compare Windows media titles.");
+            return result - Equal;
+        }
+    }
+
+    public static class ConversionDiskLabels {
+        private static readonly Regex DigitRuns = new Regex(@"\d+");
+
+        private static string Normalize(Match match) {
+            string value = match.Value;
+            StringBuilder normalized = null;
+            for (int i = 0; i < value.Length; i++) {
+                char digit = value[i];
+                if (digit >= '0' && digit <= '9') continue;
+                if (normalized == null) normalized = new StringBuilder(value);
+                normalized[i] = (char)('0' + CharUnicodeInfo.GetDecimalDigitValue(digit));
+            }
+            if (normalized != null) value = normalized.ToString();
+            value = value.TrimStart('0');
+            return value.Length == 0 ? "0" : value;
+        }
+
+        public static string Label(string name) {
+            return DigitRuns.Replace(name.ToLowerInvariant(), Normalize);
+        }
+    }
+
     public sealed class SourceRemovalLeaseV128 : IDisposable {
         [StructLayout(LayoutKind.Sequential)]
         private struct FileInformation {
@@ -520,7 +589,9 @@ namespace OptiMiyoo {
                 try {
                     if (removal && Inspect(file).Links > 1)
                         throw new IOException("Original has multiple hardlinks; keeping it and its complete source set.");
-                    lease.stream = new FileStream(file, FileAccess.Read, 1048576, false);
+                    // Keep the stream buffer small for descriptor and metadata reads.
+                    // HashStream still reads large ordinary media in 1 MiB chunks.
+                    lease.stream = new FileStream(file, FileAccess.Read, 4096, false);
                 }
                 catch { file.Dispose(); throw; }
                 return lease;
@@ -528,8 +599,9 @@ namespace OptiMiyoo {
         }
         public static string HashStream(Stream input, Action<long,long> progress) {
             long length = input.Length, total = 0;
-            byte[] buffer = new byte[1048576];
-            Stopwatch clock = Stopwatch.StartNew();
+            int capacity = (int)Math.Max(1L, Math.Min(1048576L, length));
+            byte[] buffer = new byte[capacity];
+            Stopwatch clock = progress == null ? null : Stopwatch.StartNew();
             if (progress != null) progress(0, length);
             using (SHA256 sha = SHA256.Create()) {
                 int read;
@@ -1055,12 +1127,20 @@ function Get-OptiPlaylistGuardCandidates([string]$Reference,[hashtable]$Budget,[
 function Add-SourcePolicyPlaylistProtection($Plan,$Context,[string]$Path,[IO.Stream]$Stream,[scriptblock]$CancellationCheck=$null) {
     # Read only the already verified, held source descriptor. Never follow a
     # playlist to another filesystem root or change its bytes or job ownership.
-    $memory=New-Object IO.MemoryStream
     try {
         if($CancellationCheck){& $CancellationCheck | Out-Null}
-        if($Stream.Length -gt 1048576){throw 'Source playlist exceeds the 1 MiB descriptor limit; originals kept.'}
-        $Stream.Position=0;$Stream.CopyTo($memory);$bytes=$memory.ToArray()
-        if($bytes.Length -ne $Stream.Length){throw 'Source playlist changed while reading; originals kept.'}
+        $length=$Stream.Length
+        if($length -gt 1048576){throw 'Source playlist exceeds the 1 MiB descriptor limit; originals kept.'}
+        $Stream.Position=0
+        $bytes=[byte[]]::new([int]$length)
+        $readOffset=0
+        while($readOffset -lt $bytes.Length){
+            if($CancellationCheck){& $CancellationCheck | Out-Null}
+            $count=$Stream.Read($bytes,$readOffset,[Math]::Min(65536,$bytes.Length-$readOffset))
+            if($count -le 0){throw 'Source playlist changed while reading; originals kept.'}
+            $readOffset+=$count
+        }
+        if($Stream.Length -ne $length -or $Stream.ReadByte() -ne -1){throw 'Source playlist changed while reading; originals kept.'}
         $offset=0;$encoding=New-Object Text.UTF8Encoding($false,$true)
         if($bytes.Length -ge 4 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254 -and $bytes[2] -eq 0 -and $bytes[3] -eq 0){$encoding=New-Object Text.UTF32Encoding($false,$true,$true);$offset=4}
         elseif($bytes.Length -ge 4 -and $bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 254 -and $bytes[3] -eq 255){$encoding=New-Object Text.UTF32Encoding($true,$true,$true);$offset=4}
@@ -1069,7 +1149,7 @@ function Add-SourcePolicyPlaylistProtection($Plan,$Context,[string]$Path,[IO.Str
         elseif($bytes.Length -ge 2 -and $bytes[0] -eq 254 -and $bytes[1] -eq 255){$encoding=New-Object Text.UnicodeEncoding($true,$true,$true);$offset=2}
         $text=$encoding.GetString($bytes,$offset,$bytes.Length-$offset)
         if($text.IndexOf([char]0) -ge 0){throw 'Source playlist contains invalid text; originals kept.'}
-        $lines=[regex]::Split($text,'\r\n|\n|\r')
+        $lines=$text -split '\r\n|\n|\r',16385
         if($lines.Count -gt 16384){throw 'Source playlist exceeds the 16,384-line limit. Split the playlist and retry; originals kept.'}
         $parent=[IO.Path]::GetDirectoryName($Path)
         $prefix=[IO.Path]::GetFullPath($Plan.Root).TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
@@ -1096,7 +1176,7 @@ function Add-SourcePolicyPlaylistProtection($Plan,$Context,[string]$Path,[IO.Str
             }
         }
         if($CancellationCheck){& $CancellationCheck | Out-Null}
-    } finally {$memory.Dispose();$Stream.Position=0}
+    } finally {$Stream.Position=0}
 }
 
 function Open-SourcePolicyCleanupContext($Plan,[scriptblock]$Progress=$null,$InventoryGuard=$null,$ContextOwner=$null,[scriptblock]$CancellationCheck=$null) {

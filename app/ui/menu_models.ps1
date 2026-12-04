@@ -17,28 +17,27 @@ function Get-OnionSetupPathRows {
 function Get-OnionSetupChecklistModel {
     param([Parameter(Mandatory=$true)][object[]]$Items,[string]$Message='')
     $rows=New-Object 'Collections.Generic.List[string]'
-    $rows.Add('On adds the listed types; Off removes them from the game list.')
-    $rows.Add('Other file types, games and emulator cores stay unchanged.')
-    $rows.Add('[x] On    [ ] Off    [-] Partly enabled    [--] Unavailable')
+    $rows.Add('[x] On [ ] Off [-] Mixed [--] Unavailable')
     $rows.Add('')
     $available=@($Items | Where-Object {$_.Available});$all=' '
     if($available.Count -and @($available | Where-Object {$_.State -ne 'On'}).Count -eq 0){$all='x'}
     elseif(@($available | Where-Object {$_.State -in 'On','Partial'}).Count){$all='-'}
-    $rows.Add(('1. [{0}] Toggle all installed systems' -f $all))
+    $rows.Add(('1. [{0}] Toggle all available systems' -f $all))
     $index=-1
     foreach($line in @(Get-OnionSetupMenuRows)) {
         if($line -match '^\d+\. (.+)$') {
-            $index++;$item=$Items[$index];$description=$Matches[1].Replace(': enables ',': ')
+            $index++;$item=$Items[$index]
+            $name,$detail=$Matches[1] -split ': enables ',2
+            $detail=($detail -split ' / ',2)[0].Replace(' playlists','').Replace(' tapes','').Replace(' games','')
             $mark=switch($item.State){'On'{'x'}'Off'{' '}'Partial'{'-'}default{'--'}}
-            if(-not $item.Available){$description=($description -split ':',2)[0]+': '+$item.Reason}
-            $rows.Add(('{0}. [{1}] {2}' -f ($index+2),$mark,$description))
-        } elseif($index -ge 0 -and $line) {$rows.Add($line)}
+            if(-not $item.Available){$detail=$item.Reason}
+            $rows.Add(('{0}. [{1}] {2}: {3}' -f ($index+2),$mark,$name,$detail))
+        } elseif($line -match '^\s+Default ') {$rows.Add($line)}
     }
     $rows.Add('')
-    $rows.Add('Apply saves changes and backs up changed configs.')
-    $rows.Add('Refresh Onion''s game list afterwards.')
-    $rows.Add('A. Apply (default)     B / Esc. Back without saving     Q. Exit')
-    $prompt='Number: toggle / Enter: Apply / B or Esc: Back / Q: Exit'
+    $rows.Add('Apply backs up changed configs.')
+    $rows.Add('A. Apply (default)  B/Esc. Back  Q. Exit')
+    $prompt='Number: toggle | Enter: Apply'
     if($Message){$prompt=$Message}
     [pscustomobject]@{Title='Onion SD setup / file types';Lines=[string[]]$rows.ToArray();Prompt=$prompt}
 }

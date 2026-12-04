@@ -17,7 +17,9 @@ function Remove-ArchiveSandboxScratch([string]$Path,[string]$Root,[string]$Ident
         try {if([IO.Directory]::Exists($Path)-or[IO.File]::Exists($Path)){Remove-SourcePolicyOwnedPath $Path $Root $Identity 50000};return}
         catch {$failure=$_;if(-not (Test-ArchiveSandboxSharingFailure $_)){break};Start-Sleep -Milliseconds 50}
     }
-    Write-Warning (ConvertTo-SafeExternalLine ('Temporary archive helper files were kept at '+$Path+'. '+$failure.Exception.Message))
+    # Cleanup can run while returning verified data or propagating the read error.
+    try {Write-Warning (ConvertTo-SafeExternalLine ('Temporary archive helper files were kept at '+$Path+'. '+$failure.Exception.Message))}
+    catch [Management.Automation.ActionPreferenceStopException] {}
 }
 
 function Get-ArchiveSandboxExecutableBytes {
@@ -161,7 +163,16 @@ function Assert-ArchiveSandboxMemberNames($Archive,[switch]$RequireConsistentDir
         }
         if(-not $seen.Add($normalized)){throw 'Unsafe or duplicate ZIP entry path.'}
         $directoryCount=$parts.Length-1;if($directory){$directoryCount=$parts.Length}
-        for($partIndex=1;$partIndex -le $directoryCount;$partIndex++) {
+        $parentKnown=$false
+        if($directoryCount -gt 0){
+            $parent=$normalized
+            if(-not $directory){$parent=$normalized.Substring(0,$normalized.LastIndexOf([char]'/'))}
+            # A recorded parent already passed the checks for all its ancestors.
+            # Later file entries still cannot take the name of a known directory.
+            $parentKnown=$directories.ContainsKey($parent) -and (
+                -not $RequireConsistentDirectoryCase -or $directories[$parent].Equals($parent,[StringComparison]::Ordinal))
+        }
+        for($partIndex=1;-not $parentKnown -and $partIndex -le $directoryCount;$partIndex++) {
             $directoryName=$parts[0..($partIndex-1)] -join '/'
             if($files.Contains($directoryName)){throw 'ZIP file and directory paths overlap.'}
             if($directories.ContainsKey($directoryName)) {
@@ -381,18 +392,40 @@ function Invoke-ArchiveSandbox {
     }
 }
 
-function Read-SandboxedZipText([string]$ZipPath,[IO.Compression.ZipArchive]$Archive,[IO.Compression.ZipArchiveEntry]$Entry,[long]$MaximumBytes=1048576) {
+function Close-SandboxedZipArchive([IO.Compression.ZipArchive]$Archive) {
+    try {$Archive.Dispose()}
+    finally {
+        if ([object]::ReferenceEquals($script:ArchiveTextCacheArchive,$Archive)) {
+            $script:ArchiveTextCacheArchive=$null
+            $script:ArchiveTextCache=$null
+            $script:ArchiveTextCacheBytes=0L
+            $script:ArchiveTextCachePreambles=$null
+        }
+    }
+}
+
+function Read-SandboxedZipText([string]$ZipPath,[IO.Compression.ZipArchive]$Archive,[IO.Compression.ZipArchiveEntry]$Entry,[long]$MaximumBytes=1048576,$HasPreamble=$null) {
     if($MaximumBytes -lt 1 -or $Entry.Length -gt $MaximumBytes) {throw 'ZIP text entry exceeds its supported size limit.'}
     $index=$Archive.Entries.IndexOf($Entry)
     if(-not [object]::ReferenceEquals($script:ArchiveTextCacheArchive,$Archive)) {
         $script:ArchiveTextCacheArchive=$Archive;$script:ArchiveTextCache=@{};$script:ArchiveTextCacheBytes=0L
+        $script:ArchiveTextCachePreambles=[Collections.Generic.HashSet[int]]::new()
     }
-    if($script:ArchiveTextCache.ContainsKey($index)) {return $script:ArchiveTextCache[$index]}
+    if($script:ArchiveTextCache.ContainsKey($index)) {
+        if($null -ne $HasPreamble){$HasPreamble.Value=$script:ArchiveTextCachePreambles.Contains($index)}
+        return $script:ArchiveTextCache[$index]
+    }
     $bytes=Invoke-ArchiveSandbox -ZipPath $ZipPath -Archive $Archive -Operation Read -EntryIndex $index -MaximumBytes $MaximumBytes
     $memory=New-Object IO.MemoryStream(,$bytes)
     try {
-        $text=Read-OptiBoundedText $memory $MaximumBytes ('CUE '+$Entry.FullName) $Entry.Length
-        if(($script:ArchiveTextCacheBytes+2L*$text.Length) -le 16MB) {$script:ArchiveTextCache[$index]=$text;$script:ArchiveTextCacheBytes+=2L*$text.Length}
+        $marked=$false
+        $text=Read-OptiBoundedText $memory $MaximumBytes ('CUE '+$Entry.FullName) $Entry.Length -HasPreamble ([ref]$marked)
+        if(($script:ArchiveTextCacheBytes+2L*$text.Length) -le 16MB) {
+            $script:ArchiveTextCache[$index]=$text
+            $script:ArchiveTextCacheBytes+=2L*$text.Length
+            if($marked){[void]$script:ArchiveTextCachePreambles.Add($index)}
+        }
+        if($null -ne $HasPreamble){$HasPreamble.Value=$marked}
         return $text
     }
     finally {$memory.Dispose()}

@@ -221,20 +221,30 @@ function Get-ApplicationBrokerTree([string]$Root,[string]$CopyTo,[switch]$Requir
             } finally {$directoryLease.Dispose()}
         }
     } finally {$rootLease.Dispose()}
-    return [pscustomobject]@{Exists=$true;Files=$files;Directories=@($directories.ToArray() | Sort-Object);Bytes=$bytes}
+    # Snapshot equality needs exact names and an order independent of the
+    # shell culture and the filesystem's enumeration order.
+    $directoryNames=$directories.ToArray()
+    [Array]::Sort($directoryNames,[StringComparer]::Ordinal)
+    return [pscustomobject]@{Exists=$true;Files=$files;Directories=$directoryNames;Bytes=$bytes}
 }
 
 function Assert-ApplicationBrokerSnapshot($Expected,$Actual,[string]$Description) {
-    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.Count -ne $Actual.Files.Count -or @($Expected.Directories).Count -ne @($Actual.Directories).Count){throw ($Description+' changed since the batch started.')}
+    $expectedDirectories=@($Expected.Directories);$actualDirectories=@($Actual.Directories)
+    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.Count -ne $Actual.Files.Count -or $expectedDirectories.Count -ne $actualDirectories.Count){throw ($Description+' changed since the batch started.')}
     foreach($name in $Expected.Files.Keys){if(-not $Actual.Files.ContainsKey($name) -or $Expected.Files[$name].Hash -cne $Actual.Files[$name].Hash -or $Expected.Files[$name].Length -ne $Actual.Files[$name].Length){throw ($Description+' changed since the batch started.')}}
-    for($i=0;$i -lt @($Expected.Directories).Count;$i++){if($Expected.Directories[$i] -cne $Actual.Directories[$i]){throw ($Description+' directory names changed since the batch started.')}}
+    for($i=0;$i -lt $expectedDirectories.Count;$i++){
+        if(-not [string]::Equals($expectedDirectories[$i],$actualDirectories[$i],[StringComparison]::Ordinal)){throw ($Description+' directory names changed since the batch started.')}
+    }
 }
 
 function Assert-ApplicationBrokerInventory($Expected,$Actual,[string]$Description) {
     if($null -eq $Expected -or $null -eq $Actual -or $Expected.Exists -isnot [bool] -or $Actual.Exists -isnot [bool] -or $Expected.Files -isnot [hashtable] -or $Actual.Files -isnot [hashtable] -or $null -eq $Expected.Directories -or $null -eq $Actual.Directories){throw 'Invalid broker snapshot inventory.'}
-    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.Count -ne $Actual.Files.Count -or @($Expected.Directories).Count -ne @($Actual.Directories).Count){throw ($Description+' changed since the batch started.')}
+    $expectedDirectories=@($Expected.Directories);$actualDirectories=@($Actual.Directories)
+    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.Count -ne $Actual.Files.Count -or $expectedDirectories.Count -ne $actualDirectories.Count){throw ($Description+' changed since the batch started.')}
     foreach($name in $Expected.Files.Keys){if(-not $Actual.Files.ContainsKey($name) -or $null -eq $Expected.Files[$name] -or $null -eq $Actual.Files[$name] -or $null -eq $Expected.Files[$name].Length -or $null -eq $Actual.Files[$name].Length -or $Expected.Files[$name].Length -lt 0 -or $Actual.Files[$name].Length -lt 0 -or $Expected.Files[$name].Length -ne $Actual.Files[$name].Length){throw ($Description+' changed since the batch started.')}}
-    for($i=0;$i -lt @($Expected.Directories).Count;$i++){if($Expected.Directories[$i] -cne $Actual.Directories[$i]){throw ($Description+' directory names changed since the batch started.')}}
+    for($i=0;$i -lt $expectedDirectories.Count;$i++){
+        if(-not [string]::Equals($expectedDirectories[$i],$actualDirectories[$i],[StringComparison]::Ordinal)){throw ($Description+' directory names changed since the batch started.')}
+    }
 }
 
 function Get-ApplicationBrokerState($Session) {
@@ -276,7 +286,11 @@ function Get-ApplicationBrokerModule([ValidateSet('Playlist','C64','ZX')][string
 
 function New-ApplicationBrokerSession {
     param([Parameter(Mandatory=$true)][string]$OriginalRoot,[Parameter(Mandatory=$true)][string]$WorkRoot,
-          [scriptblock]$CancellationCheck=$null)
+          [scriptblock]$CancellationCheck=$null,$SessionOwner=$null)
+    if($null -ne $SessionOwner){
+        $slot=$SessionOwner.PSObject.Properties['Session']
+        if($null -eq $slot -or $slot.MemberType -ne [Management.Automation.PSMemberTypes]::NoteProperty -or $null -ne $slot.Value){throw 'Broker startup requires a fresh caller-owned Session slot.'}
+    }
     Assert-ApplicationRootIdentity -Path $OriginalRoot
     if($CancellationCheck){& $CancellationCheck}
     $original=[IO.Path]::GetFullPath($OriginalRoot).TrimEnd('\','/');$work=[IO.Path]::GetFullPath($WorkRoot).TrimEnd('\','/')
@@ -322,8 +336,17 @@ function New-ApplicationBrokerSession {
     if($CancellationCheck){& $CancellationCheck}
     $id=[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')
     $handle=[pscustomobject]@{Id=$id;OriginalRoot=$original;WorkRoot=$work;SourceSnapshot=[pscustomobject]@{FileCount=$source.Files.Count;Bytes=$source.Bytes};DestinationSnapshot=[pscustomobject]@{FileCount=$destination.Files.Count;Bytes=$destination.Bytes};ActiveBatch=$null}
-    $script:ApplicationBrokerStates[$id]=[pscustomobject]@{Handle=$handle;Id=$id;OriginalRoot=$original;WorkRoot=$work;SourceSnapshot=$source;DestinationSnapshot=$destination;DestinationTree=$null;Batch=$null;Closed=$false}
-    return $handle
+    $registered=$false
+    try {
+        $script:ApplicationBrokerStates[$id]=[pscustomobject]@{Handle=$handle;Id=$id;OriginalRoot=$original;WorkRoot=$work;SourceSnapshot=$source;DestinationSnapshot=$destination;DestinationTree=$null;Batch=$null;Closed=$false}
+        # Transfer cleanup before yielding the snapshot through the pipeline.
+        if($null -ne $SessionOwner){$SessionOwner.Session=$handle}
+        $registered=$true
+        return $handle
+    }finally{
+        $callerReceived=($null -ne $SessionOwner -and [object]::ReferenceEquals($SessionOwner.Session,$handle))
+        if(-not $registered -and -not $callerReceived){$script:ApplicationBrokerStates.Remove($id)}
+    }
 }
 
 function Get-ApplicationBrokerFile([string]$Path,[string]$Root,[string]$CopyTo,[switch]$SingleLink,[long[]]$AllowedLengths,[switch]$ArchiveBudget,[scriptblock]$CancellationCheck=$null) {
@@ -485,27 +508,35 @@ function Assert-ApplicationBrokerOutputParentCase([string]$Parent,[string]$Root,
     }
 }
 
-function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job) {
+function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null) {
     $manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$sourceRoot=Join-Path $State.OriginalRoot 'SRC'
     if($Job.Zip){
         $archiveFiles=Get-ApplicationBrokerArchive $Module ([string]$Job.Zip)
         foreach($name in $archiveFiles.Keys){Add-ApplicationBrokerExpectedFile $manifest $name $archiveFiles[$name]}
-    } else {
-        foreach($disk in $Job.Disks){
-            $sources=@([pscustomobject]@{Name=$disk.Name;Path=$disk.Path})
-            $sources+=@(& $Module {param($disk)
-                $parent=[IO.Path]::GetDirectoryName($disk.Path)
-                if([IO.Path]::GetExtension($disk.Name) -eq '.cue'){foreach($name in @(Get-CueFiles $disk.Path)){[pscustomobject]@{Name=$name;Path=(Join-Path $parent $name)}}}
-                foreach($sbi in @(Get-SbiCompanions $disk.Path)){[pscustomobject]@{Name=(Get-SbiMemberName $disk.Name);Path=$sbi.FullName}}
-            } $disk)
-            foreach($source in $sources){
-                $key=Get-ApplicationBrokerRelative $source.Path $sourceRoot
-                if(-not $State.SourceSnapshot.Files.ContainsKey($key)){throw 'A required source file was not present in the frozen snapshot.'}
-                # Enforce the worker's required-file check before authorizing output or source removal.
-                if($State.SourceSnapshot.Files[$key].Length -eq 0){throw ('Empty file: '+$source.Name)}
-                Add-ApplicationBrokerExpectedFile $manifest $source.Name $State.SourceSnapshot.Files[$key]
+        return $manifest
+    }
+    $preserveLoose=$Plan -and $Plan.PreserveLoose
+    $sources=@(
+        if($preserveLoose){
+            foreach($write in $Plan.DataWrites){[pscustomobject]@{Name=$write.SourceRelativePath;Path=$write.SourcePath}}
+        } else {
+            foreach($disk in $Job.Disks){
+                [pscustomobject]@{Name=$disk.Name;Path=$disk.Path}
+                & $Module {param($disk)
+                    $parent=[IO.Path]::GetDirectoryName($disk.Path)
+                    if([IO.Path]::GetExtension($disk.Name) -eq '.cue'){foreach($name in @(Get-CueFiles $disk.Path)){[pscustomobject]@{Name=$name;Path=(Join-Path $parent $name)}}}
+                    foreach($sbi in @(Get-SbiCompanions $disk.Path)){[pscustomobject]@{Name=(Get-SbiMemberName $disk.Name);Path=$sbi.FullName}}
+                } $disk
             }
         }
+    )
+    foreach($source in $sources){
+        $key=Get-ApplicationBrokerRelative $source.Path $sourceRoot
+        if($preserveLoose -and -not [string]::Equals($source.Name,$key,[StringComparison]::Ordinal)){throw 'Auto source plan differs from the original source path.'}
+        if(-not $State.SourceSnapshot.Files.ContainsKey($key)){throw 'A required source file was not present in the frozen snapshot.'}
+        # Enforce the worker's required-file check before authorizing output or source removal.
+        if($State.SourceSnapshot.Files[$key].Length -eq 0){throw ('Empty file: '+$source.Name)}
+        Add-ApplicationBrokerExpectedFile $manifest $source.Name $State.SourceSnapshot.Files[$key]
     }
     return $manifest
 }
@@ -566,7 +597,11 @@ function Assert-ApplicationBrokerJobPaths($State,[string]$Operation,$Job,[hashta
         $container=Join-Path $workDst ('.m3u_'+('0'*16)+'.tmp')
         $data=Join-Path $container 'data'
         Assert-PlannedPath $data -Directory:(-not [bool]$Job.Plan.PreserveZip)
-        if(-not $Job.Plan.PreserveZip){foreach($name in $Job.Files.Keys){Assert-PlannedPath (Join-Path $data $name)}}
+        if(-not $Job.Plan.PreserveZip){
+            $stageNames=$Job.Files.Keys
+            if($Job.Plan.PSObject.Properties['PreserveLoose'] -and $Job.Plan.PreserveLoose){$stageNames=$Job.Plan.DataWrites.StageName}
+            foreach($name in $stageNames){Assert-PlannedPath (Join-Path $data $name)}
+        }
         if($Job.Plan.ZipMode -and -not $Job.Plan.PreserveZip){Assert-PlannedPath (Join-Path $container 'media.zip')}
         if($Job.Plan.HasPlaylist){Assert-PlannedPath (Join-Path $container 'playlist')}
     } else {
@@ -630,6 +665,7 @@ function Start-ApplicationBrokerBatch {
         if($selected.Count -ne 1){throw 'Unknown application system profile.'};$profile=$selected[0]
         $raw=@(& $module {param($src,$profile) $script:DiskExtensions=@($profile.Extensions);Get-Jobs $src $profile} $src $profile)
         if($raw.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
+        & $module {param($raw,$extension,$cancel)Set-PlaylistSourceNameConflicts $raw $extension $cancel} $raw $profile.Playlist $CancellationCheck
         foreach($sourceJob in $raw){
             if($CancellationCheck){& $CancellationCheck}
             $sourceJob | Add-Member NoteProperty Profile $profile
@@ -637,12 +673,11 @@ function Start-ApplicationBrokerBatch {
             $job=New-ApplicationBrokerJob $sourceJob.SourceKey $sourceJob $null
             try {
                 if($sourceJob.Error){throw $sourceJob.Error}
-                & $module {param($stem)Assert-GameStem $stem} $sourceJob.Stem
                 $media=& $module {param($job,$storage,$singleStorage)Get-GameMediaNames $job $storage $singleStorage} $sourceJob $Storage $SingleStorage
                 if(@($media.DiskNames).Count -eq 0){$job.BlockedResult='Skipped';throw 'No supported media images for this system.'}
                 $plan=& $module {param($job,$src,$dst,$storage,$media,$singleStorage)Get-PlaylistOutputPlan $job $src $dst $storage $media $singleStorage} $sourceJob $src $dst $Storage $media $SingleStorage
                 $sourceJob.OutputPlan=$plan;$job.Plan=$plan;$job.Writes=@($plan.Writes);$job.Retired=@($plan.Retired)
-                $job.Files=Get-ApplicationBrokerExpectedFiles $state $module $sourceJob
+                $job.Files=Get-ApplicationBrokerExpectedFiles $state $module $sourceJob $plan
                 if($plan.PreserveZip){$job.ContainerHash=$state.SourceSnapshot.Files[(Get-ApplicationBrokerRelative $sourceJob.Zip $src)].Hash}
                 $job.DiskNames=@($media.DiskNames)
                 $job.DataKind='Folder';if($plan.ZipMode){$job.DataKind='Zip'}elseif($plan.LooseFiles){$job.DataKind='Files'}
@@ -830,7 +865,8 @@ function Assert-ApplicationBrokerOwnership($Batch,$Job,[string]$DestinationRoot,
     if($Batch.Operation -eq 'Playlist'){
         & $Batch.Module {param($job,$profile,$dst,$references)
             $script:DiskExtensions=@($profile.Extensions)
-            $names=@($job.Plan.ContentNames)+@($job.Files.Keys)
+            $names=@($job.Plan.ContentNames)
+            if(-not $job.Plan.PSObject.Properties['PreserveLoose'] -or -not $job.Plan.PreserveLoose){$names+=@($job.Files.Keys)}
             Assert-NoMediaNesting $job.SourceJob $dst $job.Plan.ZipMode
             Assert-PlaylistOutputOwnership $job.Plan $names $references
         } $Job $Batch.Profile $DestinationRoot $ReferenceIndex
@@ -846,6 +882,13 @@ function Reset-ApplicationBrokerReferences($Batch,$ReferenceIndex,[object[]]$Tar
     } else {
         & $Batch.Module {param($index,$targets)Reset-ConversionDescriptorCacheTargets $index $targets} $ReferenceIndex $Targets
     }
+}
+
+function Write-ApplicationBrokerStagingWarning([string]$Prefix,[string]$Path) {
+    $warning=$Prefix+(ConvertTo-SafeExternalLine $Path)
+    # A staging warning must preserve the publication result or primary error.
+    try {Write-Warning $warning}
+    catch [Management.Automation.ActionPreferenceStopException] {}
 }
 
 function Close-ApplicationBrokerPublicationContainer($Container,[switch]$Preserve) {
@@ -894,8 +937,9 @@ function Copy-ApplicationBrokerOutput($State,$Batch,$Job,$ReceiptStore,$Referenc
             $playlist=($write.PSObject.Properties['Role'] -and $write.Role -eq 'Playlist')
             $expected=$Job.Files
             if($Job.DataKind -eq 'Files' -and -not $playlist){
-                if(-not $write.PSObject.Properties['MemberName'] -or -not $Job.Files.ContainsKey($write.MemberName)){throw 'Loose output has no independently planned source member.'}
-                $expected=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$expected[$write.MemberName]=$Job.Files[$write.MemberName]
+                $member=if($Batch.Operation -eq 'Playlist' -and $Job.Plan.PSObject.Properties['PreserveLoose'] -and $Job.Plan.PreserveLoose){$write.SourceRelativePath}elseif($write.PSObject.Properties['MemberName']){$write.MemberName}
+                if(-not $member -or -not $Job.Files.ContainsKey($member)){throw 'Loose output has no independently planned source member.'}
+                $expected=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$expected[$member]=$Job.Files[$member]
             }
             if($playlist){
                 # Generate trusted playlist bytes, and require the child to have
@@ -965,7 +1009,7 @@ function Copy-ApplicationBrokerOutput($State,$Batch,$Job,$ReceiptStore,$Referenc
         # the existing success-return ownership and local failure cleanup.
         if(-not $callerOwnsResources -and -not $resourcesTransferred){
             try {
-                foreach($claim in $containers){try{Close-ApplicationBrokerPublicationContainer $claim}catch{Write-Warning ('Unpublished broker staging retained: '+(ConvertTo-SafeExternalLine $claim.Path))}}
+                foreach($claim in $containers){try{Close-ApplicationBrokerPublicationContainer $claim}catch{Write-ApplicationBrokerStagingWarning 'Unpublished broker staging retained: ' $claim.Path}}
             } finally {
                 foreach($claim in $containers){if($claim.Lease){$claim.Lease.Dispose();$claim.Lease=$null}}
                 foreach($lock in $locks){$lock.Dispose()}
@@ -1107,8 +1151,8 @@ function Complete-ApplicationBrokerBatch {
                             $preserve=$false
                             if($sealed){$preserve=@($sealed.Items | Where-Object {$_.PreserveStaging -and $_.Staged.StartsWith($path+'\',[StringComparison]::OrdinalIgnoreCase)}).Count -gt 0}
                             try{Reset-ApplicationBrokerReferences $batch $referenceIndex @([pscustomobject]@{Destination=$path;Folder=$true})}
-                            catch{$preserve=$true;if($retainedPathSet.Add($path)){$retainedPaths.Add($path)};Write-Warning ('Broker reference cleanup failed; staging retained: '+(ConvertTo-SafeExternalLine $path))}
-                            finally{try{Close-ApplicationBrokerPublicationContainer $claim -Preserve:$preserve}catch{if($retainedPathSet.Add($path)){$retainedPaths.Add($path)};Write-Warning ('Broker staging retained: '+(ConvertTo-SafeExternalLine $path))}}
+                            catch{$preserve=$true;if($retainedPathSet.Add($path)){$retainedPaths.Add($path)};Write-ApplicationBrokerStagingWarning 'Broker reference cleanup failed; staging retained: ' $path}
+                            finally{try{Close-ApplicationBrokerPublicationContainer $claim -Preserve:$preserve}catch{if($retainedPathSet.Add($path)){$retainedPaths.Add($path)};Write-ApplicationBrokerStagingWarning 'Broker staging retained: ' $path}}
                         }
                     } finally {
                         # Even a reference reset or diagnostic failure must not
@@ -1150,7 +1194,19 @@ function Complete-ApplicationBrokerBatch {
             }
         }
         if($batch.SourcePlan.BlockReason -or -not (& $checkCancellation)){
-            & $batch.SourceModule {param($plan,$context,$cancel)Invoke-SourcePolicyCleanup $plan {param($label,$message)if($label -eq 'WARNING'){Write-Warning (ConvertTo-SafeExternalLine $message)}} -CleanupContext $context -CancellationCheck $cancel} $batch.SourcePlan $sourceCleanupContext $checkCancellation
+            & $batch.SourceModule {
+                param($plan,$context,$cancel)
+                Invoke-SourcePolicyCleanup $plan {
+                    param($label,$message)
+                    if($label -eq 'WARNING'){
+                        $warning=ConvertTo-SafeExternalLine $message
+                        try {Write-Warning $warning}
+                        catch [Management.Automation.ActionPreferenceStopException] {
+                            # The warning was emitted. Verified results still need a receipt.
+                        }
+                    }
+                } -CleanupContext $context -CancellationCheck $cancel
+            } $batch.SourcePlan $sourceCleanupContext $checkCancellation
         }
         # A cancellation deferred during the last connected deletion still
         # cancels the remaining UI flow, without undoing that completed set.
@@ -1168,7 +1224,9 @@ function Complete-ApplicationBrokerBatch {
                 $results.Add([pscustomobject]@{JobId=$job.JobId;SourceKey=$job.SourceKey;Result=$uncompletedResult;Detail=$detail})
             }
         }
-        foreach($result in $results){
+        $written=0;$failed=0
+        for($index=0;$index -lt $results.Count;$index++){
+            $result=$results[$index]
             # Cleanup can precede creation of a cancelled job's result row.
             # Keep exact parent paths in capture order and append only once.
             $retained=$retainedStaging[$result.JobId]
@@ -1182,22 +1240,27 @@ function Complete-ApplicationBrokerBatch {
                 }
                 else {$diskImages=@($job.SourceJob.Items | Where-Object {$_.Media}).Count;$destination=$job.Plan.RelativeData}
             }
-            $result | Add-Member NoteProperty System $batch.System
-            $result | Add-Member NoteProperty Source $sourceName
-            $result | Add-Member NoteProperty Playlist $playlist
-            $result | Add-Member NoteProperty Destination $destination
-            $result | Add-Member NoteProperty DiskImages $diskImages
             $summary=& $batch.SourceModule {param($plan,$id)Get-SourcePolicySummary $plan $id} $batch.SourcePlan $result.JobId
-            $result | Add-Member NoteProperty Original $summary.Label
-            $result | Add-Member NoteProperty RemovedFiles $summary.Removed
-            $result | Add-Member NoteProperty KeptFiles $summary.Kept
-            $result | Add-Member NoteProperty RemovalFailures $summary.Failed
+            $results[$index]=[pscustomobject]@{
+                JobId=$result.JobId;SourceKey=$result.SourceKey;Result=$result.Result;Detail=$result.Detail
+                System=$batch.System;Source=$sourceName;Playlist=$playlist;Destination=$destination;DiskImages=$diskImages
+                Original=$summary.Label;RemovedFiles=$summary.Removed;KeptFiles=$summary.Kept;RemovalFailures=$summary.Failed
+            }
+            if($result.Result -in 'Written','Overwritten'){$written++}
+            elseif($result.Result -eq 'Failed'){$failed++}
         }
-        $sourceStates=@($batch.SourcePlan.Files.Values | ForEach-Object {
-            $reason=$_.Reason;if($batch.SourcePolicy -eq 'Keep'){$reason='Keep policy selected.'}
-            [pscustomobject]@{State=$_.State;Reason=$reason}
+        $removed=0;$removalFailures=0
+        $sourceStates=@(foreach($file in $batch.SourcePlan.Files.Values){
+            if($file.State -eq 'Removed'){$removed++}
+            elseif($file.State -eq 'Failed'){$removalFailures++}
+            $reason=$file.Reason;if($batch.SourcePolicy -eq 'Keep'){$reason='Keep policy selected.'}
+            [pscustomobject]@{State=$file.State;Reason=$reason}
         })
-        return [pscustomobject]@{BatchId=$BatchId;Operation=$batch.Operation;SourcePolicy=$batch.SourcePolicy;Cancelled=$cancellation.Requested;Results=$results.ToArray();Sources=$sourceStates;Written=@($results | Where-Object {$_.Result -in 'Written','Overwritten'}).Count;Failed=@($results | Where-Object {$_.Result -eq 'Failed'}).Count;Removed=@($sourceStates | Where-Object {$_.State -eq 'Removed'}).Count;Kept=@($sourceStates | Where-Object {$_.State -ne 'Removed'}).Count;RemovalFailures=@($sourceStates | Where-Object {$_.State -eq 'Failed'}).Count}
+        return [pscustomobject]@{
+            BatchId=$BatchId;Operation=$batch.Operation;SourcePolicy=$batch.SourcePolicy;Cancelled=$cancellation.Requested
+            Results=$results.ToArray();Sources=$sourceStates;Written=$written;Failed=$failed
+            Removed=$removed;Kept=($sourceStates.Count-$removed);RemovalFailures=$removalFailures
+        }
     } finally {
         try {if($sourceCleanupContext){$sourceCleanupContext.Dispose()}}
         finally {

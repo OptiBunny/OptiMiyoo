@@ -121,21 +121,47 @@ function Close-ApplicationArchiveTask($Task) {
     $Task.Closed=$true
     $hashCancellation=$null
     if($Task.PSObject.Properties['HashCancellation']){$hashCancellation=$Task.HashCancellation}
+    $failure=$null
     try {
         if($hashCancellation){$hashCancellation.Cancel()}
-        if($Task.PowerShell) {
-            try {if($Task.Async -and -not $Task.Async.IsCompleted){$Task.PowerShell.Stop()}}
-            finally {try {Save-ApplicationArchiveWarnings $Task} finally {$Task.PowerShell.Dispose();$Task.PowerShell=$null}}
-        }
-    } finally {
+    } catch {$failure=$_}
+    finally {
         try {
-            if($Task.DestinationLease){$Task.DestinationLease.Dispose();$Task.DestinationLease=$null}
-            if($Task.InputLease){$Task.InputLease.Dispose();$Task.InputLease=$null}
-            if($Task.RootLease){$Task.RootLease.Dispose();$Task.RootLease=$null}
+            if($Task.PowerShell) {
+                try {if($Task.Async -and -not $Task.Async.IsCompleted){$Task.PowerShell.Stop()}}
+                catch {if($null -eq $failure){$failure=$_}}
+                finally {
+                    try {Save-ApplicationArchiveWarnings $Task}
+                    finally {
+                        try {$Task.PowerShell.Dispose()}
+                        catch {if($null -eq $failure){$failure=$_}}
+                        finally {$Task.PowerShell=$null}
+                    }
+                }
+            }
         } finally {
-            if($hashCancellation){$hashCancellation.Dispose();$Task.HashCancellation=$null}
+            try {
+                foreach($name in 'DestinationLease','InputLease','RootLease'){
+                    if(-not $Task.$name){continue}
+                    try {$Task.$name.Dispose()}
+                    catch {if($null -eq $failure){$failure=$_}}
+                    finally {$Task.$name=$null}
+                }
+            } finally {
+                if($hashCancellation){
+                    try {$hashCancellation.Dispose()}
+                    catch {if($null -eq $failure){$failure=$_}}
+                    finally {$Task.HashCancellation=$null}
+                }
+                # The closed task is kept for the final Stop acknowledgement.
+                # Release its progress and response buffers once paging ends.
+                foreach($name in 'Async','Bytes','Rows','Queue'){
+                    if($Task.PSObject.Properties[$name]){$Task.$name=$null}
+                }
+            }
         }
     }
+    if($failure){throw $failure}
 }
 
 function Close-ApplicationArchiveSession($BrokerSession) {
@@ -181,7 +207,14 @@ function Complete-ApplicationArchiveTask($Task,$ReceiptStore) {
         $Task.ReceiptId=$receipt.ReceiptId;$Task.Completed=$true
     } catch {
         $Task.Error=$_.Exception.Message;$Task.Completed=$true
-        Close-ApplicationArchiveTask $Task
+        try {Close-ApplicationArchiveTask $Task}
+        catch {
+            # Verification already failed and produced no receipt. Keep that
+            # result while retaining the cleanup error for the parent console.
+            try {
+                if($Task.WarningSink){Add-ApplicationArchiveWarning $Task.WarningSink ('Archive cleanup failed: '+$_.Exception.Message)}
+            } catch {}
+        }
     }
 }
 
@@ -344,8 +377,9 @@ function Invoke-ApplicationArchive {
     }
     $started=Invoke-ApplicationRpc -Operation 'Archive.Start' -Payload $payload
     $taskId=[string]$started.TaskId;$offset=0;$manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$memory=$null
-    if($Operation -eq 'Read'){$memory=New-Object IO.MemoryStream}
+    $archiveFailed=$false
     try {
+        if($Operation -eq 'Read'){$memory=New-Object IO.MemoryStream}
         while($true) {
             $response=Invoke-ApplicationRpc -Operation 'Archive.Read' -Payload @{BatchId=[string]$context.BatchId;TaskId=$taskId;Offset=$offset}
             if($response.Progress -and $Progress){& $Progress $response.Progress.Index $response.Progress.Count $response.Progress.Done $response.Progress.Length | Out-Null}
@@ -366,8 +400,15 @@ function Invoke-ApplicationArchive {
             $offset=$next;if(-not $response.More){break}
         }
         if($Operation -eq 'Read'){return ,$memory.ToArray()};return $manifest
+    } catch {
+        $archiveFailed=$true
+        throw
     } finally {
         try {Invoke-ApplicationRpc -Operation 'Archive.Stop' -Payload @{BatchId=[string]$context.BatchId;TaskId=$taskId} | Out-Null}
-        finally {if($memory){$memory.Dispose()}}
+        catch {
+            # An interrupted channel can fail during both read and stop. Keep
+            # the original failure; the host still owns session cleanup.
+            if(-not $archiveFailed){throw}
+        } finally {if($memory){$memory.Dispose()}}
     }
 }

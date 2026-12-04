@@ -116,6 +116,7 @@ function Read-ApplicationConsoleChoice($Model,$Session=$null,[switch]$ReturnOnRe
     if($sparseIdle){Reset-MioIdleInput;$idleWatch=[Diagnostics.Stopwatch]::StartNew()}
     $initialResize=Update-DisplaySize
     $rows=@($Model.Lines);$layout=Get-MenuLayout -Rows $rows -Prompt $Model.Prompt -LiteralRows:$LiteralRows
+    $plainPrompt=$null
     if(-not $script:UiVT) {
         [Console]::WriteLine($Model.Title)
         foreach($line in @(Get-PlainMenuRows $Model.Lines -Prompt $Model.Prompt -LiteralRows:$LiteralRows)){[Console]::WriteLine($line)}
@@ -142,7 +143,7 @@ function Read-ApplicationConsoleChoice($Model,$Session=$null,[switch]$ReturnOnRe
         }
         if([Console]::KeyAvailable) {
             $key=[Console]::ReadKey($true)
-            if($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+            if([int]$key.KeyChar -eq 3 -or ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
                 if($Session){$Session.Stop()}
                 throw [OperationCanceledException]::new('Application cancelled.')
             }
@@ -158,7 +159,7 @@ function Read-ApplicationConsoleChoice($Model,$Session=$null,[switch]$ReturnOnRe
                 if([char]::ToUpperInvariant($key.KeyChar) -eq 'B'){return 'B'}
                 continue
             }
-            if($key.Key -eq [ConsoleKey]::Enter){if(-not $script:UiVT){[Console]::WriteLine()};return $text.Trim().ToUpperInvariant()}
+            if($key.Key -eq [ConsoleKey]::Enter){return $text.Trim().ToUpperInvariant()}
             if($script:UiVT) {
                 if($key.Key -eq [ConsoleKey]::Backspace -and $caret -gt 0){$previous=Get-InputCaretOffset $text $caret -1;$next=Get-InputCaretOffset $text $previous 1;$text=$text.Remove($previous,$next-$previous);$caret=$previous}
                 elseif($key.Key -eq [ConsoleKey]::Delete -and $caret -lt $text.Length){$next=Get-InputCaretOffset $text $caret 1;$previous=Get-InputCaretOffset $text $next -1;$text=$text.Remove($previous,$next-$previous);$caret=$previous}
@@ -179,7 +180,11 @@ function Read-ApplicationConsoleChoice($Model,$Session=$null,[switch]$ReturnOnRe
                 [Console]::Write("`r"+$plainPrompt+' '+$text+(' '*$padding))
             }
         } else {Wait-DisplayFrame 30}
-    }} finally {$script:UiIdlePoseOverride=$null;Reset-MioSparseCrt;if($idleWatch){$idleWatch.Stop()}}
+    }} finally {
+        # A plain prompt has no full-screen redraw to move the next title to a new line.
+        if($plainPrompt){try {[Console]::WriteLine()} catch {}}
+        $script:UiIdlePoseOverride=$null;Reset-MioSparseCrt;if($idleWatch){$idleWatch.Stop()}
+    }
 }
 
 function Invoke-ApplicationPolicyPrompt {
@@ -248,36 +253,54 @@ function New-ApplicationResultLayout {
     # Let the shared renderer reclaim artwork or paragraph gaps before paging.
     # Without an initialized viewport, retain the conservative minimum panel.
     $textWidth=44;$pageSize=11
-    if($script:UiColumns -ge 44 -and $script:UiHeight -gt 0) {
-        $whole=Get-MenuLayout -Rows $sourceLines -Prompt $prompt -LiteralRows
-        if($whole.Fits) {
-            return [pscustomobject]@{Title=$title;PageList=@([pscustomobject]@{Rows=@($whole.Rows);Anchor=0L});Prompt=$prompt;TextWidth=$whole.TextWidth;PageSize=$whole.BodyRows}
+    $hasViewport=$script:UiColumns -ge 44 -and $script:UiHeight -gt 0
+    if($hasViewport) {
+        $overhead=8
+        $bodyRoom=$script:UiHeight-$overhead
+        $nonemptyRows=0
+        # The renderer can drop empty gaps, but each nonempty literal row takes
+        # at least one line and the frame and input need at least eight rows.
+        foreach($line in $sourceLines) {
+            if($line){$nonemptyRows++;if($nonemptyRows -gt $bodyRoom){break}}
+        }
+        if($nonemptyRows -le $bodyRoom) {
+            $whole=Get-MenuLayout -Rows $sourceLines -Prompt $prompt -LiteralRows
+            if($whole.Fits) {
+                return [pscustomobject]@{Title=$title;PageList=@([pscustomobject]@{Rows=@($whole.Rows);Anchor=0L});Prompt=$prompt;TextWidth=$whole.TextWidth;PageSize=$whole.BodyRows}
+            }
         }
         $empty=Get-MenuLayout -Rows @('') -LiteralRows
         $textWidth=$empty.TextWidth
-        $overhead=8
         if($empty.ShowMio -and $script:UiHeight -ge 26){$overhead=14}
-        $wrappedCount=@(Get-MenuRows $sourceLines $textWidth -LiteralRows).Count
-        $navigationRows=@(Get-MenuRows @(('Page {0}/{0} | > Next | < Previous' -f $wrappedCount)) $textWidth).Count
+    }
+    # Wrap the source once and retain each original row's span so page breaks
+    # can keep headings with their data. Empty rows count toward navigation.
+    $sourceRowCounts=$null
+    $wrapped=@(Get-MenuRows $sourceLines $textWidth -LiteralRows -SourceRowCounts ([ref]$sourceRowCounts))
+    if($hasViewport) {
+        $navigationRows=@(Get-MenuRows @(('Page {0}/{0} | > Next | < Previous' -f $wrapped.Count)) $textWidth).Count
         $pageSize=[Math]::Max(3,$script:UiHeight-$overhead-$navigationRows)
     }
     # Keep section headings with their first data row. Logical character anchors
     # retain the current part of a long report when resize changes its wrapping.
     $pageRows=New-Object 'Collections.Generic.List[string]'
     $pageList=New-Object 'Collections.Generic.List[object]'
-    $separator=$false;$offset=0L;$pageAnchor=0L
-    foreach ($line in $sourceLines) {
-        if (-not $line) {$separator=($pageRows.Count -gt 0);continue}
-        $wrapped=@(Get-MenuRows @($line) $textWidth -LiteralRows)
+    $separator=$false;$offset=0L;$pageAnchor=0L;$wrappedIndex=0
+    for($i=0;$i -lt $sourceLines.Count;$i++) {
+        $line=$sourceLines[$i]
+        $sourceRowCount=$sourceRowCounts[$i]
+        $end=$wrappedIndex+$sourceRowCount
+        if (-not $line) {$separator=($pageRows.Count -gt 0);$wrappedIndex=$end;continue}
         $needed=1
-        if ($line -in $SectionHeadings) {$needed=$wrapped.Count+1}
+        if ($line -in $SectionHeadings) {$needed=$sourceRowCount+1}
         $gap=0;if ($separator -and $pageRows.Count) {$gap=1}
         if ($pageRows.Count -and $pageRows.Count+$gap+$needed -gt $pageSize) {
             $pageList.Add([pscustomobject]@{Rows=$pageRows.ToArray();Anchor=$pageAnchor});$pageRows.Clear();$pageAnchor=$offset
         }
         if ($separator -and $pageRows.Count) {$pageRows.Add('')}
         $separator=$false
-        foreach ($row in $wrapped) {
+        for (; $wrappedIndex -lt $end; $wrappedIndex++) {
+            $row=$wrapped[$wrappedIndex]
             if ($pageRows.Count -eq $pageSize) {$pageList.Add([pscustomobject]@{Rows=$pageRows.ToArray();Anchor=$pageAnchor});$pageRows.Clear();$pageAnchor=$offset}
             $pageRows.Add($row);$offset+=$row.Length
         }
@@ -293,8 +316,15 @@ function Get-ApplicationResultPage {
     $pages=$pageList.Count
     $page=[Math]::Max(0,[Math]::Min($Page,$pages-1))
     if($Anchor -ge 0) {
-        $page=0
-        for($index=1;$index -lt $pages -and $pageList[$index].Anchor -le $Anchor;$index++){$page=$index}
+        # Anchors are nondecreasing. Keep the last matching page if two
+        # pages share an anchor, as the forward scan did.
+        $low=0;$high=$pages-1
+        while($low -lt $high){
+            $middle=$low+(($high-$low+1) -shr 1)
+            if($pageList[$middle].Anchor -le $Anchor){$low=$middle}
+            else {$high=$middle-1}
+        }
+        $page=$low
     }
     $lines=@($pageList[$page].Rows)
     if ($pages -gt 1) {$lines+=('Page {0}/{1} | > Next | < Previous' -f ($page+1),$pages)}
@@ -332,12 +362,13 @@ function Read-ApplicationResult {
             $model=Get-ApplicationResultPage -Layout $resultLayout -Page $page -Anchor $anchor
             $answer=Read-ApplicationConsoleChoice $model -ReturnOnResize -InitialText $inputText -EscapeValue 'B' -ImmediateChoices @('B','Q','>','<') -LiteralRows
             if($answer -isnot [string] -and $answer.Resized) {$page=$model.Page;if($anchor -lt 0){$anchor=$model.Anchor};$inputText=$answer.InputText;continue}
-            $inputText='';$anchor=-1L
+            $inputText=''
             if ($answer -in '', 'B') {return $true}
             if ($answer -eq 'Q') {return $false}
             if ($answer -eq '>') {$page=[Math]::Min($model.Page+1,$model.Pages-1)}
             elseif ($answer -eq '<') {$page=[Math]::Max(0,$model.Page-1)}
             else {$page=$model.Page}
+            if ($page -ne $model.Page) {$anchor=-1L}
         }
     }catch [OperationCanceledException] {
         # At this point the batch is finished; Ctrl+C simply exits its results.

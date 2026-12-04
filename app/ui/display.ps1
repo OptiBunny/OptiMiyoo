@@ -46,6 +46,7 @@ function Initialize-Display {
     $script:UiStage='Ready'; $script:UiDetail='Source files remain in SRC.'
     $script:UiPercent=-1; $script:UiMood='idle'
     $script:UiPreparing=$false; $script:UiPreparationCompleted=0; $script:UiPreparationTotal=-1
+    $script:UiProcessingStartSeconds=0.0
     $script:UiPreparationUnit='files'; $script:UiPreparationWatch=[Diagnostics.Stopwatch]::StartNew()
     $script:UiSay='Awaiting system selection.'
     $script:UiInteractive=$false; $script:UiAnsi=$false; $script:UiVT=$false
@@ -271,10 +272,21 @@ function Format-BorderText([string]$Text,[int]$X,[int]$Y,$Style,[bool]$Soft=$fal
     $direction=1; if ($Style.Height -gt 1 -and $Y -eq $Style.Height-1) {$direction=-1}
     $out=[Text.StringBuilder]::new()
     $prefix=$script:Esc+'[38;2;'; $reset=$script:Esc+'[0m'
-    for ($i=0;$i -lt $Text.Length;$i++) {
+    # Normal borders and stripe cells are ASCII. Keep the existing per-unit
+    # behavior for other text while sending one escape for each color run.
+    $grouped=$Text.Length -gt 1 -and $Text -cnotmatch '[^\x20-\x7e]'
+    for ($i=0;$i -lt $Text.Length;) {
         $at=$position+$i*$direction
-        $rgb=$palette[([int][Math]::Floor($at/4))%$palette.Count]
-        [void]$out.Append($prefix+$rgb+'m'+$Text[$i]+$reset)
+        $band=[int][Math]::Floor($at/4)
+        $rgb=$palette[$band%$palette.Count]
+        $length=1
+        if ($grouped) {
+            $offset=$at-4*$band
+            $remaining=if ($direction -gt 0) {4-$offset} else {$offset+1}
+            $length=[Math]::Min($remaining,$Text.Length-$i)
+        }
+        [void]$out.Append($prefix+$rgb+'m'+$Text.Substring($i,$length)+$reset)
+        $i+=$length
     }
     return $out.ToString()
 }
@@ -316,16 +328,38 @@ function Get-TextElementWidth([string]$Element) {
 function Get-TextWidth([string]$Text) {
     if ($Text -notmatch '[^\x00-\x7F]') {return $Text.Length}
     $width=0; $elements=[Globalization.StringInfo]::GetTextElementEnumerator($Text)
-    while ($elements.MoveNext()) {$width+=Get-TextElementWidth $elements.GetTextElement()}
+    while ($elements.MoveNext()) {
+        $element=$elements.GetTextElement()
+        if ($element.Length -eq 1 -and [int]$element[0] -lt 128) {$width++}
+        else {$width+=Get-TextElementWidth $element}
+    }
     return $width
 }
 function Get-TextPrefix([string]$Text,[int]$Width) {
     if ($Text -notmatch '[^\x00-\x7F]') {return $Text.Substring(0,[Math]::Max(0,[Math]::Min($Width,$Text.Length)))}
     $used=0; $length=0; $elements=[Globalization.StringInfo]::GetTextElementEnumerator($Text)
     while ($elements.MoveNext()) {
-        $element=$elements.GetTextElement(); $cells=Get-TextElementWidth $element
+        $element=$elements.GetTextElement()
+        $cells=1
+        if ($element.Length -ne 1 -or [int]$element[0] -ge 128) {$cells=Get-TextElementWidth $element}
         if ($used+$cells -gt $Width) {break}
         $used+=$cells; $length+=$element.Length
+    }
+    # Keep the existing cell budget. If the legacy enumerator stopped inside
+    # an emoji sequence, move the whole sequence to the next row when possible.
+    if ($length -gt 0 -and $length -lt $Text.Length -and $Text -match '[\u200C\u200D]|\uD83C[\uDDE6-\uDDFF\uDFFB-\uDFFF]') {
+        try {
+            if ($script:InputTextLegacyElements -and $script:InputTextInitializationState -ne -1) {
+                $starts=Get-InputTextStarts $Text
+                $at=[Array]::BinarySearch($starts,$length)
+                if ($at -lt 0) {
+                    $start=$starts[(-bnot $at)-1]
+                    if ($start -gt 0) {$length=$start}
+                }
+            }
+        } catch {
+            # Keep displaying results if the optional legacy helper cannot load.
+        }
     }
     return $Text.Substring(0,$length)
 }
@@ -878,7 +912,10 @@ function Get-MioSweepLevels([int]$Phase) {
     $key=$geometry.Key+'|'+$regionMode+'|'+$frames
     if (-not $script:MioSweepLevels.ContainsKey($key)) {
         if ($script:MioSweepLevels.Count -ge 4) {$script:MioSweepLevels.Clear()}
-        $templates=New-Object 'object[]' $frames
+        $templates=[object[]]::new($frames)
+        $baseLevels=@{Logo=[int[]](@(100,84)*5);Bunny=[int[]](@(100,88)*12)}
+        $offsets=@{Logo=2*($geometry.LogoRow-1);Bunny=2*($geometry.BunnyRow-1)}
+        $gains=@(1.02,0.92,0.99)
         for ($step=0;$step -lt $frames;$step++) {
             # One physical half-cell row per frame in either artwork region.
             # The taller bunny therefore takes longer, at the same speed.
@@ -886,19 +923,11 @@ function Get-MioSweepLevels([int]$Phase) {
             if ($regionMode -eq 'Logo' -and $geometry.LogoRow -eq 0) {$center=-1000000.0}
             $regions=@{}
             foreach ($region in 'Logo','Bunny') {
-                $count=24; $offset=2*($geometry.BunnyRow-1)
-                if ($region -eq 'Logo') {$count=10; $offset=2*($geometry.LogoRow-1)}
-                $levels=New-Object 'int[]' $count
-                for ($row=0;$row -lt $count;$row++) {
-                    $base=100; if (($row%2) -eq 1) {$base=84; if ($region -eq 'Bunny') {$base=88}}
-                    $distance=$offset+$row-$center; $gain=1.0
-                    # A soft leading edge, one dim sweep row, then a faint
-                    # phosphor recovery. Keep the footprint to three pixels
-                    # and preserve the brighter/darker scanline ordering.
-                    if ($distance -eq 0) {$gain=0.92}
-                    elseif ($distance -eq 1) {$gain=0.99}
-                    elseif ($distance -eq -1) {$gain=1.02}
-                    $levels[$row]=[int][Math]::Min(100,[Math]::Round($base*$gain))
+                $levels=$baseLevels[$region].Clone()
+                # Only three half-cell rows can differ from the base scanlines.
+                $first=$center-$offsets[$region]-1
+                for ($row=[Math]::Max(0,$first);$row -lt [Math]::Min($levels.Length,$first+3);$row++) {
+                    $levels[$row]=[int][Math]::Min(100,[Math]::Round($levels[$row]*$gains[$row-$first]))
                 }
                 $regions[$region]=$levels
             }
@@ -1047,28 +1076,41 @@ function Get-DisplayMioFrame([string]$Mood,[string]$PoseOverride) {
     }
     return (Get-MioFrame $Mood 0 $PoseOverride)
 }
-function Format-PrideProgressCells([string]$Cells) {
-    $text=''
-    for ($i=0;$i -lt $Cells.Length;$i++) {
+function Format-ProgressCells([string]$Cells) {
+    if(-not $script:UiAnsi -or -not $Cells.Length){return $Cells}
+    $text=[Text.StringBuilder]::new()
+    $start=0;$previous=''
+    for($i=0;$i -lt $Cells.Length;$i++){
         $rgb='71;78;103'
-        if ($Cells[$i] -eq '#') {$rgb=$script:Pride[([int][Math]::Floor($i*$script:Pride.Count/$Cells.Length))%$script:Pride.Count]}
-        $text+=(Color-Text ([string]$Cells[$i]) $rgb)
-    }
-    return $text
-}
-function Get-ProgressBar([double]$Percent,[int]$Width,[int]$Tick) {
-    $text=''
-    if ($Percent -ge 0) {
-        $filled=[int][Math]::Floor($Width*[Math]::Min(100,$Percent)/100)
-        $text=Format-PrideProgressCells (('#'*$filled)+('.'*($Width-$filled)))
-    } else {
-        $spot=$Tick%($Width+4)-4
-        for ($i=0;$i -lt $Width;$i++) {
-            if ($i -ge $spot -and $i -lt $spot+4) {$text+=(Color-Text '=' $script:Trans[($i+5)%5])}
-            else {$text+=(Color-Text '.' '71;78;103')}
+        if($Cells[$i] -eq '#'){$rgb=$script:Pride[([int][Math]::Floor($i*$script:Pride.Count/$Cells.Length))%$script:Pride.Count]}
+        elseif($Cells[$i] -eq '='){$rgb=$script:Trans[($i+5)%5]}
+        if($rgb -cne $previous){
+            if($i -gt $start){[void]$text.Append((Color-Text $Cells.Substring($start,$i-$start) $previous))}
+            $start=$i
+            $previous=$rgb
         }
     }
-    return ('['+$text+']')
+    [void]$text.Append((Color-Text $Cells.Substring($start) $previous))
+    return $text.ToString()
+}
+function Get-ProgressDisplayPercent([double]$Percent) {
+    # Rounding the label must not make an incomplete stage look finished.
+    if ($Percent -gt 99 -and $Percent -lt 100) {return 99.0}
+    return $Percent
+}
+function Get-ProgressBar([double]$Percent,[int]$Width,[int]$Tick) {
+    if ($Percent -ge 0) {
+        $filled=[int][Math]::Floor($Width*[Math]::Min(100.0,$Percent)/100)
+        $cells=('#'*$filled)+('.'*($Width-$filled))
+    } else {
+        $spot=$Tick%($Width+4)-4
+        $cells=''
+        for ($i=0;$i -lt $Width;$i++) {
+            if ($i -ge $spot -and $i -lt $spot+4) {$cells+='='}
+            else {$cells+='.'}
+        }
+    }
+    return ('['+(Format-ProgressCells $cells)+']')
 }
 function Get-TerminalFrame([string[]]$Lines) {
     # Keep one blank row above every screen and one spare row below it.
@@ -1134,11 +1176,14 @@ function Write-TerminalPanel([string[]]$Lines,[int]$InputColumn=0) {
     [Console]::Write($frame.ToString())
 }
 
-function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$SourceDefaults,[switch]$NoPathBreaks,[switch]$LiteralRows) {
+function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$SourceDefaults,[switch]$NoPathBreaks,[switch]$LiteralRows,[ref]$SourceRowCounts) {
     $rows=[System.Collections.Generic.List[string]]::new()
     $defaults=[System.Collections.Generic.List[bool]]::new()
+    $rowCounts=$null
+    if($SourceRowCounts){$rowCounts=[int[]]::new($Lines.Count)}
     $sourceIndex=0
     foreach ($text in $Lines) {
+        $start=$rows.Count
         $line=$text -replace '[\x00-\x1f\x7f-\x9f]',' '
         if (-not $LiteralRows) {$line=$line.TrimStart()}
         $isDefault=($line -match '^(?:\d+|[A-Z])\..*\(default\)')
@@ -1163,8 +1208,10 @@ function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$So
         }
         $rows.Add($line)
         $defaults.Add($isDefault)
+        if($SourceRowCounts){$rowCounts[$sourceIndex]=$rows.Count-$start}
         $sourceIndex++
     }
+    if($SourceRowCounts){$SourceRowCounts.Value=$rowCounts}
     if ($DefaultRows) {$DefaultRows.Value=$defaults.ToArray()}
     return $rows.ToArray()
 }
@@ -1335,15 +1382,15 @@ function Get-MenuLayout([string[]]$Rows,[switch]$NoInput,[bool[]]$DefaultRows,[s
     $key=('{0}|{1}|{2}|{3}|{4}' -f $width,$script:UiColumns,$script:UiHeight,[bool]$NoInput,[bool]$LiteralRows)
     $key+='|'+($DefaultRows -join ',')+'|'+$Prompt
     $cached=$script:UiMenuLayoutCache
-    if ($cached -and $cached.Key -ceq $key -and $cached.Rows.Count -eq $Rows.Count) {
+    if ($cached -and [string]::Equals($cached.Key,$key,[StringComparison]::Ordinal) -and $cached.Rows.Count -eq $Rows.Count) {
         $same=$true
-        for ($i=0;$i -lt $Rows.Count;$i++) {if ($Rows[$i] -cne $cached.Rows[$i]) {$same=$false;break}}
+        for ($i=0;$i -lt $Rows.Count;$i++) {if (-not [string]::Equals($Rows[$i],$cached.Rows[$i],[StringComparison]::Ordinal)) {$same=$false;break}}
         if ($same) {return $cached.Layout}
     }
     $parts=Get-MenuControlParts $Rows $DefaultRows -LiteralRows:$LiteralRows
     $controlDefaults=$null
     $controls=@(Get-MenuRows $parts.ControlRows $width ([ref]$controlDefaults) $parts.ControlDefaults)
-    $footer=@(Get-MenuFooterLayout $Prompt $controls $controlDefaults $width)
+    $footer=@(Get-MenuFooterLayout $Prompt $parts.ControlRows $parts.ControlDefaults $width)
     $overhead=7+$footer.Count;$fullOverhead=13+$footer.Count;if ($NoInput) {$overhead--;$fullOverhead--}
     $result=$null
     if ($width -ge 72) {
@@ -1405,15 +1452,17 @@ function Draw-MenuPanel([string]$Title,[string[]]$Rows,[string]$Prompt,
     $patchable=($menuLayout.ShowMio -and $script:UiVT -and -not $script:UiDemo -and -not $NoInput -and
         ($script:UiIdlePoseOverride -or $script:UiSparseCrtPhase -ge 0 -or $script:UiIdleMenuCache.SparseCrt) -and $mio.Count -eq 12 -and
         (-not $script:UiPendingEvents -or $script:UiPendingEvents.Count -eq 0))
-    $rowsKey=($Rows -join [char]0)+'|'+($menuLayout.DefaultRows -join ',')+'|'+($controlRows -join [char]0)+'|'+($menuLayout.ControlDefaults -join ',')
+    $rowsKey=([bool]$LiteralRows).ToString()+'|'+($Rows -join [char]0)+'|'+($menuLayout.DefaultRows -join ',')+'|'+($controlRows -join [char]0)+'|'+($menuLayout.ControlDefaults -join ',')
     $cached=$script:UiIdleMenuCache
     if ($patchable -and $cached -and $script:UiPinned -and
         $cached.Width -eq $w -and $cached.Height -eq $script:UiHeight -and
         $cached.Columns -eq $script:UiColumns -and $cached.BannerRows -eq $script:UiBannerRows -and
         $cached.PanelRows -eq $script:UiRows -and $cached.FrameRows -eq $script:UiLastFrameRows -and
-        $cached.Title -ceq $Title -and $cached.RowsKey -ceq $rowsKey -and $cached.Prompt -ceq $Prompt -and
+        [string]::Equals($cached.Title,$Title,[StringComparison]::Ordinal) -and
+        [string]::Equals($cached.RowsKey,$rowsKey,[StringComparison]::Ordinal) -and
+        [string]::Equals($cached.Prompt,$Prompt,[StringComparison]::Ordinal) -and
         $cached.PromptColor -ceq $PromptColor -and
-        $cached.InputText -ceq $InputText -and $cached.Caret -eq $Caret -and $cached.Mood -ceq $Mood -and
+        [string]::Equals($cached.InputText,$InputText,[StringComparison]::Ordinal) -and $cached.Caret -eq $Caret -and $cached.Mood -ceq $Mood -and
         $cached.Ansi -eq $script:UiAnsi -and $cached.VT -eq $script:UiVT -and $cached.Version -ceq $script:AppVersion -and
         $cached.Effect -ceq $script:DisplayEffect -and $cached.MenuActive -eq $script:UiMenuActive -and
         $cached.EventCount -eq $script:UiEventRows.Count) {
@@ -1453,9 +1502,9 @@ function Draw-MenuPanel([string]$Title,[string[]]$Rows,[string]$Prompt,
     $channelRight=' '
     if ($menuLayout.ShowMio) {$channelRight=(Color-Text ' | ' '91;104;151')+(Color-Text (Fit-Text $mioStatus 22) '249;172;204')}
     $lines.Add('  '+(Format-BorderText '|' 0 1 $border)+' '+(Color-Text (Fit-Text $channel $left) '107;216;245')+$channelRight+(Format-BorderText '|' ($w-1) 1 $border))
-    # Match complete warnings before coloring, including explanations split across rows.
+    # Match complete menu warnings, including explanations split across rows.
     $warnings=@()
-    if ($script:UiAnsi) {
+    if ($script:UiAnsi -and -not $LiteralRows) {
         $warningPatterns=@(
             '\[[^\[\]]*(?:unsupported|unverified|not\s+installed|unpack)[^\[\]]*\]',
             '^[^\r\n]*\bcannot\s+(?:follow\s+playlist\s+links\s+inside\s+ZIPs|load\s+(?:playlists|ZIPs(?:\s+through\s+RetroArch)?))\.',
@@ -1477,16 +1526,18 @@ function Draw-MenuPanel([string]$Title,[string[]]$Rows,[string]$Prompt,
             }
         }
         $rgb='218;224;244'
-        if ($i -lt $menuLayout.DefaultRows.Count -and $menuLayout.DefaultRows[$i]) {$rgb='255;221;144'}
-        elseif ($warningRow) {$rgb='255;96;96'}
-        elseif ($unverifiedRow) {$rgb='255;190;96'}
-        elseif ($text -match '^[A-Z]\.\s') {$rgb='107;216;245'}
+        if (-not $LiteralRows) {
+            if ($i -lt $menuLayout.DefaultRows.Count -and $menuLayout.DefaultRows[$i]) {$rgb='255;221;144'}
+            elseif ($warningRow) {$rgb='255;96;96'}
+            elseif ($unverifiedRow) {$rgb='255;190;96'}
+            elseif ($text -match '^[A-Z]\.\s') {$rgb='107;216;245'}
+        }
         $rightColumn=' '
         if ($menuLayout.ShowMio) {$rightColumn=(Color-Text ' | ' '91;104;151')+$right}
         $fitted=Fit-Text $text $left
-        $progress=[regex]::Match($fitted,'^\[(?<cells>[#.]+)\](?<suffix> \d+% *)$')
-        if ($progress.Success) {
-            $content=(Color-Text '[' $rgb)+(Format-PrideProgressCells $progress.Groups['cells'].Value)+(Color-Text (']'+$progress.Groups['suffix'].Value) $rgb)
+        $progress=if (-not $LiteralRows) {[regex]::Match($fitted,'^(?<label>(?:Stage |Total )?)\[(?<cells>[#.=]+)\](?<suffix> +(\d+%|working) *)$')}
+        if ($progress -and $progress.Success) {
+            $content=(Color-Text ($progress.Groups['label'].Value+'[') $rgb)+(Format-ProgressCells $progress.Groups['cells'].Value)+(Color-Text (']'+$progress.Groups['suffix'].Value) $rgb)
         } else {$content=Color-Text $fitted $rgb}
         $lines.Add('  '+(Format-BorderText '|' 0 ($i+2) $border)+' '+$content+$rightColumn+(Format-BorderText '|' ($w-1) ($i+2) $border))
         $rowOffset+=$text.Length+1
@@ -1548,7 +1599,7 @@ function Get-OnionProgressRows([string]$Stage,[string]$Detail='',
         $count=('{0} / {1} {2} complete' -f $Completed,$Total,$Unit)
         $percent=100.0;if ($Total -gt 0) {$percent=100.0*$Completed/$Total}
         $filled=[int][Math]::Floor(28*$percent/100)
-        $bar='['+('#'*$filled)+('.'*(28-$filled))+('] {0:N0}%' -f $percent)
+        $bar='['+('#'*$filled)+('.'*(28-$filled))+('] {0:N0}%' -f (Get-ProgressDisplayPercent $percent))
     }
     $detailRows=@(Get-ProgressTextRows $Detail $Width 4)
     # Do not force four blank detail rows when the reported message is short.
@@ -1574,14 +1625,12 @@ function Show-OnionProgress([string]$Stage,[string]$Detail='',
     if (-not $Force -and -not $changed -and -not ($finished -and -not $script:UiOnionProgressFinished) -and $script:UiPreparationWatch.ElapsedMilliseconds -lt 150) {return}
     $script:UiOnionProgressStage=$Stage;$script:UiOnionProgressFinished=$finished
     $script:UiPreparationWatch.Restart()
-    $count='Working...';$bar=''
-    if ($Total -ge 0) {
-        $count=('{0} / {1} {2} complete' -f $Completed,$Total,$Unit)
-        $percent=100.0;if ($Total -gt 0) {$percent=100.0*$Completed/$Total}
-        $filled=[int][Math]::Floor(28*$percent/100)
-        $bar='['+('#'*$filled)+('.'*(28-$filled))+('] {0:N0}%' -f $percent)
+    if (-not $script:UiVT) {
+        $count='Working...'
+        if ($Total -ge 0) {$count=('{0} / {1} {2} complete' -f $Completed,$Total,$Unit)}
+        Write-Host ($Stage+' / '+$count+' / '+$Detail)
+        return
     }
-    if (-not $script:UiVT) {Write-Host ($Stage+' / '+$count+' / '+$Detail);return}
     [void](Update-DisplaySize)
     $width=[Math]::Max(12,$script:UiWidth-28)
     if ($script:UiWidth -lt 72) {$width=[Math]::Max(12,$script:UiWidth-4)}
@@ -1633,6 +1682,7 @@ function Read-PlainMenuInput([string]$Prompt,[switch]$PromptShown) {
     else {Write-Host ((Format-MenuPrompt $Prompt $width).TrimEnd()+': ') -NoNewline}
     if ([Console]::IsInputRedirected) {
         $line=[Console]::ReadLine()
+        [Console]::WriteLine()
         if ($null -eq $line) {return 'Q'}
         if ([string]::Equals($line,([string][char]27),[StringComparison]::Ordinal)) {return 'B'}
         return $line.Trim()
@@ -1733,6 +1783,7 @@ function Read-DisplayInput([string]$Prompt,[string]$Title='Selection',
 
 function Show-ConversionStart([string]$System) {
     $script:UiSystem=$System; $script:UiGame='Preparing the input batch'
+    $script:UiProcessingStartSeconds=0.0
     Show-PreparationProgress 'Scanning SRC' 'Reading source files and preparing the queue.' 0 -1 'files' -Force
 }
 
@@ -1750,7 +1801,7 @@ function Show-PreparationProgress([string]$Stage,[string]$Detail,[long]$Complete
     $script:UiPercent=-1
     if ($Total -ge 0) {
         $script:UiPercent=100
-        if ($Total -gt 0) {$script:UiPercent=[Math]::Max(0,[Math]::Min(100,100.0*$Completed/$Total))}
+        if ($Total -gt 0) {$script:UiPercent=[Math]::Max(0.0,[Math]::Min(100.0,100.0*$Completed/$Total))}
     }
     $script:UiMood='scan'; $script:UiSay='Preparing the queue before processing begins.'
     if ($Stage -match 'Check|Verif|Hash') {$script:UiMood='check'; $script:UiSay='Checking game groups, source files and output paths.'}
@@ -1758,7 +1809,7 @@ function Show-PreparationProgress([string]$Stage,[string]$Detail,[long]$Complete
     if ($Total -ge 0) {$status=('{0:N0} / {1:N0} {2} checked' -f $Completed,$Total,$Unit)}
     if ($changed) {$script:UiLastStage=$Stage; Write-Event 'STAGE' ($Stage+' / '+$status+' / '+$Detail)}
     if (-not $script:UiVT -and $script:UiInteractive) {
-        Write-Progress -Id 2 -Activity $Stage -Status ($status+' / '+$Detail) -PercentComplete ([int]$script:UiPercent)
+        Write-Progress -Id 2 -Activity $Stage -Status ($status+' / '+$Detail) -PercentComplete ([int](Get-ProgressDisplayPercent $script:UiPercent))
     }
     if (-not $script:UiVT -and $finished -and -not $wasFinished) {Write-Log ('PREPARED: '+$Stage+' / '+$status)}
     Draw-DisplayPanel -Force:($Force -or $changed -or ($finished -and -not $wasFinished))
@@ -1766,6 +1817,7 @@ function Show-PreparationProgress([string]$Stage,[string]$Detail,[long]$Complete
 function Complete-PreparationProgress {
     if ($script:UiPreparing) {
         $script:UiPreparing=$false
+        if ($script:Clock) {$script:UiProcessingStartSeconds=$script:Clock.Elapsed.TotalSeconds}
         if ($script:UiInteractive -and -not $script:UiVT) {Write-Progress -Id 2 -Activity 'Preparing batch' -Completed}
     }
 }
@@ -1785,15 +1837,15 @@ function Draw-DisplayPanel([switch]$Force) {
     $expanded=(-not $compact -and $script:UiHeight -ge 35)
     $mio=@(Get-DisplayMioFrame $script:UiMood $script:UiPoseOverride)
     $count=[Math]::Min($script:Total,$script:Processed+1)
-    $clock='00:00:00'; if ($script:Clock) {$clock=Format-Duration $script:Clock.Elapsed.TotalSeconds}
-    $pct='working'; if ($script:UiPercent -ge 0) {$pct=('{0,3:N0}%' -f $script:UiPercent)}
+    $elapsed=0.0; $clock='00:00:00'
+    if ($script:Clock) {$elapsed=$script:Clock.Elapsed.TotalSeconds; $clock=Format-Duration $elapsed}
+    $pct='working'; if ($script:UiPercent -ge 0) {$pct=('{0,3:N0}%' -f (Get-ProgressDisplayPercent $script:UiPercent))}
     $barPrefix=''; if ($script:UiDemo -or $expanded) {$barPrefix='Stage '}
     $barWidth=$left-13-$barPrefix.Length
     $barTick=$script:UiTick
     if ($script:UiDemo) {$barTick=$script:UiDemoProgressTick}
     $bar=$barPrefix+(Get-ProgressBar $script:UiPercent $barWidth $barTick)+' '+$pct
-    $queuePercent=[Math]::Max(0,[Math]::Min(100,100.0*$script:Processed/[Math]::Max(1,$script:Total)))
-    if ($script:Processed -lt $script:Total) { $queuePercent=[Math]::Min($queuePercent,99) }
+    $queuePercent=[Math]::Max(0.0,[Math]::Min(100.0,100.0*$script:Processed/[Math]::Max(1,$script:Total)))
     $queue=('Queue {0}/{1} complete' -f $script:Processed,$script:Total)
     # Overall work uses completed sets, independently of the current stage.
     # Reuse the spare body row so the panel keeps its existing minimum size.
@@ -1803,14 +1855,19 @@ function Draw-DisplayPanel([switch]$Force) {
         $queuePercent=$tour.Percent; $queue=$tour.Caption
         $showQueueBar=($tour.Count -gt 0)
     }
-    $queuePct=('{0,3:N0}%' -f $queuePercent); $queueBar=''; $queueBarWidth=$left-19
+    $queuePct=('{0,3:N0}%' -f (Get-ProgressDisplayPercent $queuePercent)); $queueBar=''; $queueBarWidth=$left-19
     if ($showQueueBar) {$queueBar='Total '+(Get-ProgressBar $queuePercent $queueBarWidth $barTick)+' '+$queuePct}
     $setLine=('SET '+$count+' / '+$script:Total+'  '+$script:UiGame)
     if ($script:Total -eq 0 -and $script:UiStage -ne 'Preparation finished') {$queue='Queue: scanning source files'; $setLine=$script:UiGame}
+    if ($script:UiStage -eq 'Preparation finished') {$setLine=$script:UiGame}
     $eta='ETA: pending first completed set'
-    if ($script:UiStage -eq 'Preparation finished' -or ($script:Total -gt 0 -and $script:Processed -ge $script:Total)) {$eta='Final verification pending'}
+    if ($script:UiStage -eq 'Preparation finished' -or ($script:Total -gt 0 -and $script:Processed -ge $script:Total)) {
+        $eta=''
+        if ($script:Ok -gt 0) {$eta='Final verification pending'}
+    }
     elseif ($script:Processed -ge 1 -and $script:Clock -and $script:Total -gt $script:Processed) {
-        $eta='ETA ~'+(Format-Duration ($script:Clock.Elapsed.TotalSeconds/$script:Processed*($script:Total-$script:Processed)))+' (by completed sets)'
+        $processingSeconds=[Math]::Max(0.0,$elapsed-$script:UiProcessingStartSeconds)
+        $eta='ETA ~'+(Format-Duration ($processingSeconds/$script:Processed*($script:Total-$script:Processed)))+' (by completed sets)'
     }
     if ($script:UiPreparing) {
         $setLine='PREPARING INPUT BATCH'
@@ -1926,7 +1983,7 @@ function Show-SourceCleanupProgress([string]$Stage,[string]$Detail,[long]$Comple
     $script:UiSystem='SOURCE CLEANUP'; $script:UiGame='Verifying before original removal'
     $script:UiStage=$Stage; $script:UiDetail=$Detail; $script:UiPercent=-1
     if ($TotalBytes -gt 0) {
-        $script:UiPercent=[Math]::Max(0,[Math]::Min(100,100.0*$CompletedBytes/$TotalBytes))
+        $script:UiPercent=[Math]::Max(0.0,[Math]::Min(100.0,100.0*$CompletedBytes/$TotalBytes))
     }
     $script:UiMood='check'; $script:UiSay='Checking saved output and originals before removal.'
     $changed=($script:UiLastStage -ne $Stage)
@@ -2506,9 +2563,8 @@ function Show-MioPreview([string]$Section='Tour') {
                         $anchor=$pendingAnchor; if ($anchor -lt 0 -and $resized) {$anchor=$pageAnchor}
                         $page=Get-MioPreviewMenuPage $rows $pageIndex $anchor; $pendingAnchor=-1L
                         $pageIndex=$page.Index; $pageCount=$page.Count
-                        # Compact views have no page anchor. Retain the last valid
-                        # reading position until the paged layout returns.
-                        if ($page.Anchor -ge 0) {$pageAnchor=$page.Anchor}
+                        # Keep the reading position through compact and whole-scene layouts.
+                        if ($page.Count -gt 1) {$pageAnchor=$page.Anchor}
                         $script:UiDemoPage=$pageIndex+1; $script:UiDemoPageCount=$pageCount
                         Draw-MenuPanel ('DEMO / '+$scene.Stage) $page.Rows $script:UiSay '' -1 $scene.Mood -DefaultRows $page.DefaultRows
                     } else {Draw-DisplayPanel -Force}
@@ -2569,10 +2625,14 @@ function Show-ClosingPanel([int]$RemovalFailures=0) {
     $script:UiSystem='PREPARATION COMPLETE'; $script:UiGame='Prepared outputs await final verification'
     $script:UiStage='Preparation finished'; $script:UiDetail='Waiting for final verification and saving to DST.'; $script:UiPercent=100
     $script:UiMood='happy'; $script:UiSay='Files prepared. Waiting for final verification.'
+    if ($script:Ok -eq 0) {
+        $script:UiGame='No outputs prepared'
+        $script:UiDetail=''
+    }
     if ($script:Failed -gt 0) {$script:UiMood='oops'; $script:UiSay='Preparation finished with errors. Review the results.'}
     elseif ($RemovalFailures -gt 0) {$script:UiMood='oops'; $script:UiSay='Source cleanup needs attention. Review the warnings.'}
     elseif ($script:ReportProblem) {$script:UiMood='oops'; $script:UiSay='A temporary log or report could not be saved. Check warnings.'}
-    elseif ($script:Ok -eq 0) {$script:UiMood='wait'; $script:UiSay='No files prepared. Source files are unchanged.'}
+    elseif ($script:Ok -eq 0) {$script:UiMood='wait'; $script:UiSay='Source files are unchanged.'}
     Draw-DisplayPanel -Force
     # Leave the last panel visible above the summary instead of erasing it.
     $script:UiRows=0

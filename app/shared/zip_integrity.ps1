@@ -37,6 +37,14 @@ namespace OptiMiyoo {
             if (bytes.Length != count) throw new InvalidDataException("Truncated ZIP directory.");
             return bytes;
         }
+        private static void ReadExact(BinaryReader reader, byte[] buffer) {
+            int offset = 0;
+            while (offset < buffer.Length) {
+                int read = reader.Read(buffer, offset, buffer.Length - offset);
+                if (read == 0) throw new InvalidDataException("Truncated ZIP directory.");
+                offset += read;
+            }
+        }
         private static ushort U16(byte[] bytes, int pos) { return BitConverter.ToUInt16(bytes, pos); }
         private static uint U32(byte[] bytes, int pos) { return BitConverter.ToUInt32(bytes, pos); }
         private static ulong U64(byte[] bytes, int pos) { return BitConverter.ToUInt64(bytes, pos); }
@@ -91,9 +99,10 @@ namespace OptiMiyoo {
                 long directoryEnd = (long)(offset + size);
                 stream.Position = (long)offset;
                 uint[] checksums = new uint[expectedCount];
+                byte[] header = new byte[46];
                 for (int i = 0; i < expectedCount; i++) {
                     if (directoryEnd - stream.Position < 46) throw new InvalidDataException("Truncated ZIP directory entry.");
-                    byte[] header = ReadBytes(reader, 46);
+                    ReadExact(reader, header);
                     if (U32(header, 0) != 0x02014b50U) throw new InvalidDataException("Invalid ZIP directory entry.");
                     if ((U16(header, 8) & 0x2041) != 0) throw new InvalidDataException("Encrypted ZIP entries are unsupported.");
                     if (U16(header, 34) != 0) throw new InvalidDataException("Split ZIP entries are unsupported.");

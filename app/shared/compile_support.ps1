@@ -2,25 +2,49 @@
 # Bootstrap only the few file APIs needed here; compiling source_policy would
 # recursively call this helper. Reflection.Emit creates no temporary files.
 function Get-OptiCompilerFileApi {
-    $type='OptiMiyoo.CompilerFilesV1' -as [type]
+    $type='OptiMiyoo.CompilerFilesV2' -as [type]
     if ($type) {return $type}
-    $name=New-Object Reflection.AssemblyName('OptiMiyoo.CompilerFilesV1')
+    $name=New-Object Reflection.AssemblyName('OptiMiyoo.CompilerFilesV2')
     $assembly=[AppDomain]::CurrentDomain.DefineDynamicAssembly($name,[Reflection.Emit.AssemblyBuilderAccess]::Run)
     $module=$assembly.DefineDynamicModule($name.Name)
     $builder=$module.DefineType($name.Name,[Reflection.TypeAttributes]'Public, Abstract, Sealed')
     $safe=[Microsoft.Win32.SafeHandles.SafeFileHandle]
+    $openParameters=[type[]]@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])
     $definitions=@(
-        @('CreateFileW',$safe,[type[]]@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),
+        @('CreateFileW',$safe,$openParameters),
         @('GetFileInformationByHandle',[bool],[type[]]@($safe,[IntPtr])),
         @('SetFileInformationByHandle',[bool],[type[]]@($safe,[int],[IntPtr],[uint32]))
     )
     $import=[Runtime.InteropServices.DllImportAttribute]
-    $attribute=[Reflection.Emit.CustomAttributeBuilder]::new($import.GetConstructor([type[]]@([string])),[object[]]@('kernel32.dll'),[Reflection.FieldInfo[]]@($import.GetField('SetLastError'),$import.GetField('ExactSpelling')),[object[]]@($true,$true))
+    # DefineMethod lets DllImport create the .NET Framework P/Invoke metadata
+    # with SetLastError. DefinePInvokeMethod creates it before the attribute.
+    $fields=[Reflection.FieldInfo[]]@(
+        $import.GetField('SetLastError'),$import.GetField('ExactSpelling'),
+        $import.GetField('CharSet'),$import.GetField('CallingConvention')
+    )
+    $values=[object[]]@($true,$true,[Runtime.InteropServices.CharSet]::Unicode,[Runtime.InteropServices.CallingConvention]::Winapi)
+    $attribute=[Reflection.Emit.CustomAttributeBuilder]::new($import.GetConstructor([type[]]@([string])),[object[]]@('kernel32.dll'),$fields,$values)
     foreach ($definition in $definitions) {
-        $method=$builder.DefinePInvokeMethod($definition[0],'kernel32.dll',[Reflection.MethodAttributes]'Public, Static, PinvokeImpl',[Reflection.CallingConventions]::Standard,$definition[1],$definition[2],[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode)
+        $method=$builder.DefineMethod($definition[0],[Reflection.MethodAttributes]'Public, Static, PinvokeImpl',$definition[1],$definition[2])
         $method.SetCustomAttribute($attribute)
         $method.SetImplementationFlags($method.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
+        if ($definition[0] -ceq 'CreateFileW') {$createFile=$method}
     }
+
+    # PowerShell can overwrite the thread's last error before examining the handle.
+    # Return the handle and capture the error inside the same managed call.
+    $openSignature=[type[]]($openParameters + [int].MakeByRefType())
+    $open=$builder.DefineMethod('OpenFile',[Reflection.MethodAttributes]'Public, Static',$safe,$openSignature)
+    $il=$open.GetILGenerator()
+    for ($index=0;$index -lt $openParameters.Length;$index++) {
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_S,[byte]$index)
+    }
+    $il.Emit([Reflection.Emit.OpCodes]::Call,$createFile) # Keep the handle on the stack for return.
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_S,[byte]$openParameters.Length)
+    $getError=[Runtime.InteropServices.Marshal].GetMethod('GetLastWin32Error',[type[]]@())
+    $il.Emit([Reflection.Emit.OpCodes]::Call,$getError)
+    $il.Emit([Reflection.Emit.OpCodes]::Stind_I4)
+    $il.Emit([Reflection.Emit.OpCodes]::Ret)
     return $builder.CreateType()
 }
 
@@ -50,10 +74,12 @@ function Open-OptiCompilerFile([string]$Path,[uint32]$Access,[uint32]$Share,[uin
     $native=[IO.Path]::GetFullPath($Path)
     if ($native.StartsWith('\\?\',[StringComparison]::Ordinal) -or $native.StartsWith('\\.\',[StringComparison]::Ordinal)) {throw 'Device paths are not supported.'}
     $native=if ($native.StartsWith('\\',[StringComparison]::Ordinal)) {'\\?\UNC\'+$native.Substring(2)} else {'\\?\'+$native}
-    $handle=$api::CreateFileW($native,$Access,$Share,[IntPtr]::Zero,$Creation,$flags,[IntPtr]::Zero)
+    $errorCode=0
+    $handle=$api::OpenFile($native,$Access,$Share,[IntPtr]::Zero,$Creation,$flags,[IntPtr]::Zero,[ref]$errorCode)
     if ($handle.IsInvalid) {
-        $errorCode=[Runtime.InteropServices.Marshal]::GetLastWin32Error();$handle.Dispose()
-        throw [ComponentModel.Win32Exception]::new($errorCode,'Compiler scratch file could not be opened safely.')
+        $handle.Dispose()
+        $reason=[ComponentModel.Win32Exception]::new($errorCode).Message
+        throw [ComponentModel.Win32Exception]::new($errorCode,('Compiler scratch file could not be opened safely. Windows error {0}. {1}' -f $errorCode,$reason))
     }
     return $handle
 }
@@ -168,13 +194,24 @@ function Add-OptiMiyooType {
             catch {$cleanupFailure=$_}
             finally {$process.Dispose()}
         }
+        $cleanupPath=$null
         try {
             foreach ($entry in $entries) {
-                try {Remove-OptiCompilerReservation $entry} catch {if (-not $cleanupFailure) {$cleanupFailure=$_}}
+                try {Remove-OptiCompilerReservation $entry}
+                catch {
+                    if (-not $cleanupFailure) {
+                        $cleanupFailure=$_
+                        $cleanupPath=$entry.Path
+                    }
+                }
             }
         } finally {for ($index=$parents.Count-1;$index -ge 0;$index--) {$parents[$index].Dispose()}}
         if ($cleanupFailure) {
-            if ($failure) {Write-Warning ('Compiler scratch cleanup failed: '+$cleanupFailure.Exception.Message)} else {throw $cleanupFailure}
+            if (-not $failure) {throw $cleanupFailure}
+            $detail=$cleanupFailure.Exception.Message
+            if ($cleanupPath) {$detail=$cleanupPath+': '+$detail}
+            # A terminating warning must not replace the error from compilation.
+            try {Write-Warning ('Compiler scratch cleanup failed: '+$detail)} catch {}
         }
     }
 }

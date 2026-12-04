@@ -247,7 +247,7 @@ function Test-ApplicationPreparationNavigation($Session) {
     # text-entry prompts retain sole ownership while asking for a path.
     while([Console]::KeyAvailable) {
         $key=[Console]::ReadKey($true)
-        if($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+        if([int]$key.KeyChar -eq 3 -or ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
             $Session.Stop();throw [OperationCanceledException]::new('Application cancelled.')
         }
         if(-not ($key.Modifiers -band ([ConsoleModifiers]::Control -bor [ConsoleModifiers]::Alt)) -and $key.Key -in [ConsoleKey]::Q,[ConsoleKey]::B,[ConsoleKey]::Escape) {
@@ -261,7 +261,7 @@ function Test-ApplicationPreparationNavigation($Session) {
 function Write-ApplicationBootstrap {
     param($Session,[string]$Entry,[hashtable]$Arguments,$Batch)
     $scriptName=@{Playlist='app/playlists/make_playlists.ps1';C64='app/C64/convert_c64.ps1';ZX='app/ZX/convert_zx.ps1';SD='app/onion/prepare_onion.ps1'}[$Entry]
-    $config=@{Entry=$scriptName;Arguments=$Arguments;Batch=$Batch}
+    $config=@{Entry=$scriptName;Arguments=$Arguments;Batch=$Batch;Version=$script:AppVersion}
     $encoding=New-Object Text.UTF8Encoding($true)
     [IO.File]::WriteAllText((Join-Path $Session.CodePath 'launch.json'),(ConvertTo-Json -InputObject $config -Depth 16 -Compress),$encoding)
     $boot=@'
@@ -270,6 +270,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'app/runtime/application_entry.ps1')
 if (-not (Test-ApplicationWorker)) {throw 'The application did not start inside its required boundary.'}
 $config=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'launch.json') -Raw | ConvertFrom-Json
+$optiInstalledVersion=[string]$config.Version
 if ($config.Entry -ne 'app/onion/prepare_onion.ps1') {
     . (Join-Path $PSScriptRoot 'app/runtime/application_jobs.ps1')
     . (Join-Path $PSScriptRoot 'app/runtime/application_archive.ps1')
@@ -293,50 +294,79 @@ exit $code
 }
 
 function Write-ApplicationVerifiedReport([string]$Root,$Result,[switch]$PassThru) {
-    $lease=$null;$csvStream=$null;$logStream=$null;$csvWriter=$null;$logWriter=$null
-    $reportError=$null
+    $lease=$null
+    $errors=New-Object 'Collections.Generic.List[string]'
+    $saved=@{Csv=$null;Log=$null}
     $stamp=(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+'_'+[Guid]::NewGuid().ToString('N').Substring(0,8)
-    $csv=Join-Path $Root ('OptiMiyoo_'+$stamp+'.csv');$log=Join-Path $Root ('OptiMiyoo_'+$stamp+'.log')
     try {
+        $paths=[ordered]@{
+            CSV=(Join-Path $Root ('OptiMiyoo_'+$stamp+'.csv') -ErrorAction Stop)
+            Log=(Join-Path $Root ('OptiMiyoo_'+$stamp+'.log') -ErrorAction Stop)
+        }
         $lease=Open-SourcePolicyDirectoryLease $Root
-        $csvStream=[IO.File]::Open($csv,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
-        $csvWriter=New-Object IO.StreamWriter($csvStream,(New-Object Text.UTF8Encoding($true)))
-        $logStream=[IO.File]::Open($log,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
-        $logWriter=New-Object IO.StreamWriter($logStream,(New-Object Text.UTF8Encoding($true)))
-        $rows=@($Result.Results | Select-Object System,Source,Playlist,@{Name='MediaFiles';Expression={$_.DiskImages}},Result,Original,RemovedFiles,KeptFiles,RemovalFailures,Detail | ConvertTo-SafeReportRow | ConvertTo-Csv -NoTypeInformation)
-        foreach ($line in $rows) {$csvWriter.WriteLine($line)}
-        $skipped=@($Result.Results | Where-Object {$_.Result -eq 'Skipped'}).Count
-        $logWriter.WriteLine(('OptiMiyoo verified results: {0} published; {1} skipped; {2} failed.' -f $Result.Written,$skipped,$Result.Failed))
-        $logWriter.WriteLine(('Source policy: '+$Result.SourcePolicy.ToUpperInvariant()))
-        $logWriter.WriteLine(('Originals in this batch: {0} removed | {1} kept | {2} removal failures' -f $Result.Removed,$Result.Kept,$Result.RemovalFailures))
-        foreach ($reason in @($Result.Sources | Where-Object {$_.State -ne 'Removed' -and $_.Reason} | ForEach-Object {$_.Reason} | Sort-Object -Unique)) {
-            $logWriter.WriteLine(('Originals kept: '+(ConvertTo-SafeExternalLine $reason)))
-        }
-        foreach ($row in $Result.Results) {$logWriter.WriteLine((ConvertTo-SafeExternalLine ($row.Source+': '+$row.Result+' / '+$row.Original+' / '+$row.Detail)))}
-        $csvWriter.Flush();$csvStream.Flush($true);$logWriter.Flush();$logStream.Flush($true)
-        if(-not $PassThru){
-            Write-Host ('Report: '+(ConvertTo-SafeExternalLine $csv))
-            Write-Host ('Log: '+(ConvertTo-SafeExternalLine $log))
-        }
-    } catch {$reportError=$_.Exception.Message}
-    finally {
-        # A failed writer flush must not leave another report or the root locked.
-        # Close raw streams too, including when writer construction did not finish.
-        foreach ($resource in @($csvWriter,$csvStream,$logWriter,$logStream,$lease)) {
-            if ($resource) {
-                try {$resource.Dispose()} catch {if ($null -eq $reportError) {$reportError=$_.Exception.Message}}
+        foreach ($kind in $paths.Keys) {
+            $stream=$null;$writer=$null;$failure=$null
+            try {
+                $stream=[IO.File]::Open($paths[$kind],[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+                $writer=New-Object IO.StreamWriter($stream,(New-Object Text.UTF8Encoding($true)))
+                if ($kind -eq 'Csv') {
+                    $fields=@('System','Source','Playlist',@{Name='MediaFiles';Expression={$_.DiskImages}},
+                        'Result','Original','RemovedFiles','KeptFiles','RemovalFailures','Detail')
+                    if ($Result.Results.Count) {
+                        $Result.Results | Select-Object -Property $fields | ConvertTo-SafeReportRow | ConvertTo-Csv -NoTypeInformation |
+                            ForEach-Object {$writer.WriteLine($_)}
+                    } else {
+                        $header=[pscustomobject]@{} | Select-Object -Property $fields | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1
+                        $writer.WriteLine($header)
+                    }
+                } else {
+                    $skipped=0
+                    foreach($row in $Result.Results){if($row.Result -eq 'Skipped'){$skipped++}}
+                    $writer.WriteLine(('OptiMiyoo verified results: {0} published; {1} skipped; {2} failed.' -f $Result.Written,$skipped,$Result.Failed))
+                    if ($Result.Cancelled) {$writer.WriteLine('Batch cancelled.')}
+                    $writer.WriteLine(('Source policy: '+$Result.SourcePolicy.ToUpperInvariant()))
+                    $writer.WriteLine(('Originals in this batch: {0} removed | {1} kept | {2} removal failures' -f $Result.Removed,$Result.Kept,$Result.RemovalFailures))
+                    $reasons=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+                    foreach($file in $Result.Sources){
+                        if($file.State -ne 'Removed' -and $file.Reason){[void]$reasons.Add([string]$file.Reason)}
+                    }
+                    foreach ($reason in $reasons) {
+                        $writer.WriteLine(('Originals kept: '+(ConvertTo-SafeExternalLine $reason)))
+                    }
+                    foreach ($row in $Result.Results) {$writer.WriteLine((ConvertTo-SafeExternalLine ($row.Source+': '+$row.Result+' / '+$row.Original+' / '+$row.Detail)))}
+                }
+                $writer.Flush();$stream.Flush($true)
+            } catch {$failure=$_.Exception.Message}
+            finally {
+                # Close the raw stream even if writer construction failed.
+                foreach ($resource in @($writer,$stream)) {
+                    if ($resource) {
+                        try {$resource.Dispose()} catch {if ($null -eq $failure) {$failure=$_.Exception.Message}}
+                    }
+                }
             }
+            if ($null -eq $failure) {$saved[$kind]=$paths[$kind]}
+            else {$errors.Add(($kind+': '+$failure))}
         }
+    } catch {$errors.Add($_.Exception.Message)}
+    finally {
+        if ($lease) {try {$lease.Dispose()} catch {$errors.Add($_.Exception.Message)}}
     }
-    if($PassThru){return [pscustomobject]@{Csv=$csv;Log=$log;Error=$reportError}}
-    if ($null -ne $reportError) {Write-Warning ('Could not save the verified result report: '+(ConvertTo-SafeExternalLine $reportError))}
+    $reportError=if($errors.Count){$errors -join ' | '}else{$null}
+    if($PassThru){return [pscustomobject]@{Csv=$saved.Csv;Log=$saved.Log;Error=$reportError}}
+    if ($null -ne $reportError) {
+        Write-Warning ('Result file warning. '+(ConvertTo-SafeExternalLine $reportError))
+    }
+    if ($saved.Csv) {Write-Host ('Report: '+(ConvertTo-SafeExternalLine $saved.Csv))}
+    if ($saved.Log) {Write-Host ('Log: '+(ConvertTo-SafeExternalLine $saved.Log))}
 }
 
 function Get-ApplicationBatchResultLines {
     param([Parameter(Mandatory=$true)]$Result,$ReportInfo)
     if($Result.Cancelled){'Batch cancelled. Completed outputs were kept; remaining originals were kept.'}
     else {'Batch finished.'}
-    $skipped=@($Result.Results | Where-Object {$_.Result -eq 'Skipped'}).Count
+    $skipped=0
+    foreach($row in $Result.Results){if($row.Result -eq 'Skipped'){$skipped++}}
     'Published: {0} | Skipped: {1} | Failed: {2}' -f $Result.Written,$skipped,$Result.Failed
     if(-not $Result.Written){'No files were published.'}
     if($Result.Failed){'Some outputs could not be published. Review the details below.'}
@@ -344,16 +374,18 @@ function Get-ApplicationBatchResultLines {
     'Source policy: '+(ConvertTo-SafeExternalLine ([string]$Result.SourcePolicy).ToUpperInvariant())
     'Originals in this batch: {0} removed | {1} kept | {2} removal failures' -f $Result.Removed,$Result.Kept,$Result.RemovalFailures
     if($Result.RemovalFailures){'Some originals could not be removed. Review the details below.'}
-    foreach($reason in @($Result.Sources | Where-Object {$_.State -ne 'Removed' -and $_.Reason} | ForEach-Object {$_.Reason} | Sort-Object -Unique)){
+    $reasons=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach($file in $Result.Sources){
+        if($file.State -ne 'Removed' -and $file.Reason){[void]$reasons.Add([string]$file.Reason)}
+    }
+    foreach($reason in $reasons){
         'Originals kept: '+(ConvertTo-SafeExternalLine $reason)
     }
     if($ReportInfo){
         ''
-        if($null -ne $ReportInfo.Error){'Could not save the verified result report: '+(ConvertTo-SafeExternalLine $ReportInfo.Error)}
-        else {
-            'Report: '+(ConvertTo-SafeExternalLine $ReportInfo.Csv)
-            'Log: '+(ConvertTo-SafeExternalLine $ReportInfo.Log)
-        }
+        if($null -ne $ReportInfo.Error){'Result file warning. '+(ConvertTo-SafeExternalLine $ReportInfo.Error)}
+        if($ReportInfo.Csv){'Report: '+(ConvertTo-SafeExternalLine $ReportInfo.Csv)}
+        if($ReportInfo.Log){'Log: '+(ConvertTo-SafeExternalLine $ReportInfo.Log)}
     }
     if($Result.Results){
         ''
@@ -386,18 +418,27 @@ function Show-ApplicationBatchResult {
 }
 
 function Initialize-ApplicationVersion([string]$ApplicationRoot) {
-    # Trusted prompts run outside the worker and use the installed version file.
+    # Trusted prompts use the same installed version format as the packager.
     $stream=$null;$reader=$null
     try {
         $stream=[IO.File]::OpenRead((Join-Path $ApplicationRoot 'VERSION'))
-        if ($stream.Length -lt 1 -or $stream.Length -gt 64) {throw 'Invalid installed application version.'}
-        $reader=New-Object IO.StreamReader($stream,[Text.Encoding]::UTF8,$true)
-        $version=$reader.ReadToEnd().Trim()
-        if ($version -cnotmatch '\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:[-+][0-9A-Za-z.-]{1,32})?\z') {throw 'Invalid installed application version.'}
-        $script:AppVersion=$version
+        $reader=[IO.BinaryReader]::new($stream)
+        $bytes=$reader.ReadBytes(65)
     } finally {
         if ($reader) {$reader.Dispose()} elseif ($stream) {$stream.Dispose()}
     }
+    $invalid='Invalid installed application version.'
+    if ($bytes.Length -lt 1 -or $bytes.Length -gt 64) {throw $invalid}
+    $version=[Text.Encoding]::UTF8.GetString($bytes).Trim([char[]]" `t`r`n")
+    $number='(?:0|[1-9][0-9]{0,5})'
+    $pattern='\A{0}\.{0}\.{0}(?:(?<kind>[-+])(?<label>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\z' -f $number
+    $parsed=[regex]::Match($version,$pattern)
+    if (-not $parsed.Success) {throw $invalid}
+    $label=$parsed.Groups['label'].Value
+    if ($label.Length -gt 32 -or ($parsed.Groups['kind'].Value -eq '-' -and $label -match '(?:\A|\.)0[0-9]+(?:\.|\z)')) {
+        throw $invalid
+    }
+    $script:AppVersion=$version
 }
 
 function Invoke-ApplicationHost {
@@ -460,8 +501,9 @@ function Invoke-ApplicationHost {
         $again=$true;$exitCode=1;$selectedOnionRoot=$null;$resumeSelection=$null;$nextBatchSelection=$null
         if ($Entry -eq 'SD') {$selectedOnionRoot=$originalArguments.OnionRoot}
         while ($again) {
-            $again=$false;$session=$null;$broker=$null;$native=$null;$state=$null;$sd=$null;$sdResult=$null
+            $again=$false;$session=$null;$broker=$null;$native=$null;$state=$null;$sd=$null;$sdResult=$null;$reportInfo=$null
             $sdOwner=[pscustomobject]@{Session=$null}
+            $brokerOwner=[pscustomobject]@{Session=$null}
             $approvedSelection=$nextBatchSelection;$nextBatchSelection=$null
             $menuOnly=($menu -and $Entry -ne 'SD' -and -not $approvedSelection)
             $preparationCancellation=$null
@@ -513,7 +555,7 @@ function Invoke-ApplicationHost {
                     # No worker is alive in this fresh session while host-owned
                     # collection snapshots are copied into writable staging.
                     if($preparationCancellation){& $preparationCancellation}
-                    $broker=New-ApplicationBrokerSession -OriginalRoot $originalRoot -WorkRoot $session.WorkPath -CancellationCheck $preparationCancellation
+                    $broker=New-ApplicationBrokerSession -OriginalRoot $originalRoot -WorkRoot $session.WorkPath -CancellationCheck $preparationCancellation -SessionOwner $brokerOwner
                     if($preparationCancellation){& $preparationCancellation}
                     $native=New-ApplicationJobBroker -ApplicationRoot $application -ReceiptStore $receipts
                 }
@@ -632,20 +674,40 @@ function Invoke-ApplicationHost {
                         $serviceCleanupFailure=$null
                         try {if ($native) {Close-ApplicationJobBroker $native}}
                         catch {$serviceCleanupFailure=$_}
-                        try {if ($broker) {Close-ApplicationArchiveSession $broker}}
+                        $brokerToClose=if($broker){$broker}else{$brokerOwner.Session}
+                        try {if ($brokerToClose) {Close-ApplicationArchiveSession $brokerToClose}}
                         catch {if ($null -eq $serviceCleanupFailure) {$serviceCleanupFailure=$_}}
-                        try {if ($broker) {Close-ApplicationBrokerSession $broker}}
+                        try {if ($brokerToClose) {Close-ApplicationBrokerSession $brokerToClose}}
                         catch {if ($null -eq $serviceCleanupFailure) {$serviceCleanupFailure=$_}}
                         try {if ($sdOwner.Session) {Close-ApplicationSdSession -Session $sdOwner.Session}}
                         catch {if ($null -eq $serviceCleanupFailure) {$serviceCleanupFailure=$_}}
                         if ($null -ne $serviceCleanupFailure) {throw $serviceCleanupFailure}
                     } finally {
-                        if ($session) {
-                            $session.Dispose()
-                            if ($session.CleanupWarning) {
-                                $cleanupWarning=ConvertTo-SafeExternalLine $session.CleanupWarning
-                                if ($consoleScreen) {$deferredWarnings.Add($cleanupWarning)}
-                                else {Write-Warning $cleanupWarning}
+                        try {
+                            if ($session) {
+                                $session.Dispose()
+                                if ($session.CleanupWarning) {
+                                    $cleanupWarning=ConvertTo-SafeExternalLine $session.CleanupWarning
+                                    if ($consoleScreen) {$deferredWarnings.Add($cleanupWarning)}
+                                    else {
+                                        try {Write-Warning $cleanupWarning}
+                                        catch [Management.Automation.ActionPreferenceStopException] {
+                                            # The warning was emitted. Verified SD results still need to be shown.
+                                            if(-not $sdResult){throw}
+                                        }
+                                    }
+                                }
+                            }
+                        } catch {
+                            if($null -eq $serviceCleanupFailure){throw}
+                            $secondary='Additional relay cleanup error: '+(ConvertTo-SafeExternalLine $_.Exception.Message)
+                            if($consoleScreen){$deferredWarnings.Add($secondary)}
+                            else {try {Write-Warning $secondary -WarningAction Continue} catch {}}
+                        } finally {
+                            # Save any already verified result even if the relay
+                            # or another service could not clean up.
+                            if ($state -and $state.Result) {
+                                $reportInfo=Write-ApplicationVerifiedReport $originalRoot $state.Result -PassThru
                             }
                         }
                     }
@@ -658,9 +720,7 @@ function Invoke-ApplicationHost {
             if ($state -and $state.Result) {
                 $resultCancelled=$false
                 if($null -ne $state.Result.PSObject.Properties['Cancelled']){$resultCancelled=[bool]$state.Result.Cancelled}
-                # Save reports before drawing. The final page is based only on
-                # parent-verified results, after Dispose has stopped the relay.
-                $reportInfo=Write-ApplicationVerifiedReport $originalRoot $state.Result -PassThru
+                # The final page uses verified results after the relay stops.
                 if($resultCancelled){$again=$false;if($exitCode -ne 1){$exitCode=137}}
                 if ($state.Result.Failed -or $state.Result.RemovalFailures) {$exitCode=1}
                 $pauseForResults=(-not $resultCancelled -and -not $navigation -and $menu -and -not $originalArguments.NoPause -and
@@ -706,7 +766,10 @@ function Invoke-ApplicationHost {
             finally {
                 try {
                     foreach ($message in $deferredFailures) {Write-Host $message -ForegroundColor Red}
-                    foreach ($message in $deferredWarnings) {Write-Warning $message}
+                    foreach ($message in $deferredWarnings) {
+                        if($null -ne $serviceCleanupFailure){Write-Warning $message -WarningAction Continue}
+                        else {Write-Warning $message}
+                    }
                 } finally {
                     # Archive diagnostics are already escaped. Show them only
                     # after relay and primary-screen cleanup have been attempted.

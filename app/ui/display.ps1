@@ -1176,7 +1176,7 @@ function Write-TerminalPanel([string[]]$Lines,[int]$InputColumn=0) {
     [Console]::Write($frame.ToString())
 }
 
-function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$SourceDefaults,[switch]$NoPathBreaks,[switch]$LiteralRows,[ref]$SourceRowCounts) {
+function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$SourceDefaults,[switch]$NoPathBreaks,[switch]$LiteralRows,[ref]$SourceRowCounts,[int]$MaximumRows=[int]::MaxValue) {
     $rows=[System.Collections.Generic.List[string]]::new()
     $defaults=[System.Collections.Generic.List[bool]]::new()
     $rowCounts=$null
@@ -1189,9 +1189,13 @@ function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$So
         $isDefault=($line -match '^(?:\d+|[A-Z])\..*\(default\)')
         if ($null -ne $SourceDefaults -and $sourceIndex -lt $SourceDefaults.Count) {$isDefault=$SourceDefaults[$sourceIndex]}
         # Measure each bounded prefix once instead of rescanning the whole remainder.
-        while ($true) {
+        while ($rows.Count -lt $MaximumRows) {
             $prefix=Get-TextPrefix $line $Width
-            if ($prefix.Length -eq $line.Length) {break}
+            if ($prefix.Length -eq $line.Length) {
+                $rows.Add($line)
+                $defaults.Add($isDefault)
+                break
+            }
             # Literal filenames retain every wrapping space and leading character.
             $cut=$prefix.Length
             if (-not $LiteralRows) {$cut=$prefix.LastIndexOf(' ')}
@@ -1206,10 +1210,9 @@ function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$So
             $line=$line.Substring($cut)
             if (-not $LiteralRows) {$line=$line.TrimStart()}
         }
-        $rows.Add($line)
-        $defaults.Add($isDefault)
         if($SourceRowCounts){$rowCounts[$sourceIndex]=$rows.Count-$start}
         $sourceIndex++
+        if($rows.Count -ge $MaximumRows){break}
     }
     if($SourceRowCounts){$SourceRowCounts.Value=$rowCounts}
     if ($DefaultRows) {$DefaultRows.Value=$defaults.ToArray()}
@@ -1568,7 +1571,8 @@ function Get-ProgressTextRows([string]$Text,[int]$Width,[int]$Count) {
     # A path or tool message must not add terminal controls or new panel rows.
     $safe=$Text -replace '[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]',' '
     # Fixed-height fields retain dense wrapping rather than spending a row on a path prefix.
-    $rows=@(Get-MenuRows @($safe) $Width -NoPathBreaks)
+    # One extra row distinguishes an exact fit from text that needs an ellipsis.
+    $rows=@(Get-MenuRows @($safe) $Width -NoPathBreaks -MaximumRows ($Count+1))
     if ($rows.Count -gt $Count) {
         $rows=@($rows[0..($Count-1)])
         $rows[$Count-1]=(Get-TextPrefix $rows[$Count-1] ($Width-3)).TrimEnd()+'...'

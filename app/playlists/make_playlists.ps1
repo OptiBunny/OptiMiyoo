@@ -658,13 +658,15 @@ function Get-Jobs([string]$SourceRoot, $Profile) {
     $orderedGroups=@($groups.Values | Sort-Object Stem); $ordered=0
     Show-PreparationProgress 'Ordering game files' 'Checking file labels and playback order.' 0 $orderedGroups.Count 'sets'
     foreach ($group in $orderedGroups) {
-        $tags=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         if ($group.Disks.Count -gt 1) {
+            $tags=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
             foreach ($disk in $group.Disks) {
                 if (-not $disk.Tagged -or -not $tags.Add((Get-NaturalDiskKey $disk.Tag))) {$group.Error='Ambiguous set: repeated disk number or mixed numbered/unnumbered files. Separate alternate releases.'}
             }
+            $group.Disks=@($group.Disks | Sort-Object @{Expression={Get-NaturalDiskKey $_.Tag}},@{Expression={Get-NaturalDiskKey $_.Name}})
+        } else {
+            $group.Disks=$group.Disks.ToArray()
         }
-        $group.Disks=@($group.Disks | Sort-Object @{Expression={Get-NaturalDiskKey $_.Tag}},@{Expression={Get-NaturalDiskKey $_.Name}})
         $group
         $ordered++; Show-PreparationProgress 'Ordering game files' $group.Stem $ordered $orderedGroups.Count 'sets'
     }

@@ -402,9 +402,9 @@ function Get-ApplicationBatchResultModel {
 
 function Read-ApplicationBatchResult {
     param([Parameter(Mandatory=$true)]$Result,$ReportInfo,[switch]$NoAnimation,[switch]$NoColor,
-          [ValidateSet('CRT','Smooth')][string]$DisplayEffect='CRT')
+          [ValidateSet('CRT','Smooth')][string]$DisplayEffect='CRT',[ValidateSet('Main','Settings','Exit')][string]$Destination='Main')
     Read-ApplicationResult -Lines @(Get-ApplicationBatchResultLines $Result $ReportInfo) -Title 'Batch results' `
-        -SectionHeadings @('Output details:') -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $DisplayEffect
+        -SectionHeadings @('Output details:') -Destination $Destination -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $DisplayEffect
 }
 
 function Show-ApplicationBatchResult {
@@ -481,7 +481,7 @@ function Invoke-ApplicationHost {
     if (-not $explicitStorage -and $Entry -in 'C64','ZX') {
         $startPage=$Entry;$Entry='Playlist';$menu=$true
     }
-    $consoleScreen=$null;$session=$null;$pendingSdReceipt=$null
+    $consoleScreen=$null;$session=$null;$pendingSdReceipt=$null;$pendingBatchReceipt=$null
     $deferredFailures=New-Object 'System.Collections.Generic.List[string]'
     $deferredWarnings=New-Object 'System.Collections.Generic.List[string]'
     # One bounded diagnostic sink survives archive tasks and batch navigation.
@@ -646,8 +646,10 @@ function Invoke-ApplicationHost {
                     $script:DisplayEffect=$displayEffect
                     Initialize-Display;$progressDisplay=$true
                     $sdResult=Complete-ApplicationSdSession -Session $sd -Progress $sdProgress -ApplicationSession $session
-                    if ($menu -and $sdResult.Cancelled -and ($sdResult.Changed -or $sdResult.Failed -or
-                        $sdResult.VerifiedBackups -or $sdResult.UnverifiedBackups)) {
+                    # Keep completed SD results through relay shutdown too. Back
+                    # can arrive after the final save but before the menu resumes.
+                    if (-not $sdResult.Cancelled -or $sdResult.Changed -or $sdResult.Failed -or
+                        $sdResult.VerifiedBackups -or $sdResult.UnverifiedBackups) {
                         $pendingSdReceipt=$sdResult
                     }
                 }
@@ -713,6 +715,9 @@ function Invoke-ApplicationHost {
                             # or another service could not clean up.
                             if ($state -and $state.Result) {
                                 $reportInfo=Write-ApplicationVerifiedReport $originalRoot $state.Result -PassThru
+                                # Keep the verified result until it has been shown. Even a
+                                # service or relay cleanup failure can follow publication.
+                                $pendingBatchReceipt=$state.Result
                             }
                         }
                     }
@@ -722,44 +727,54 @@ function Invoke-ApplicationHost {
             if($navigation -and $exitCode -ne 1){$exitCode=0}
             if($cancelled -and -not $navigation){break}
             if ($state) {$displayEffect=$state.DisplayEffect}
+            # NoPause writes directly to the primary screen. A subsequent
+            # menu opens its own alternate screen without erasing the result.
+            if ($originalArguments.NoPause -and $consoleScreen -and ($sdResult -or $pendingBatchReceipt)) {
+                $consoleScreen.Dispose();$consoleScreen=$null
+            }
             if ($state -and $state.Result) {
                 $resultCancelled=$false
                 if($null -ne $state.Result.PSObject.Properties['Cancelled']){$resultCancelled=[bool]$state.Result.Cancelled}
                 # The final page uses verified results after the relay stops.
                 if($resultCancelled){$again=$false;if($exitCode -ne 1){$exitCode=137}}
                 if ($state.Result.Failed -or $state.Result.RemovalFailures) {$exitCode=1}
-                $pauseForResults=(-not $resultCancelled -and -not $navigation -and $menu -and -not $originalArguments.NoPause -and
-                    $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
-                $returnToMenu=Show-ApplicationBatchResult -Result $state.Result -ReportInfo $reportInfo -NoPause:(-not $pauseForResults) `
-                    -NoAnimation:$originalArguments.NoAnimation -NoColor:$originalArguments.NoColor -DisplayEffect $displayEffect
-                if($pauseForResults){$again=$returnToMenu;if($again){$startPage='Main'}}
+                if (-not $menu -or (-not $resultCancelled -and -not $navigation)) {
+                    $pauseForResults=($menu -and $interactiveScreen -and -not $originalArguments.NoPause)
+                    $returnToMenu=Show-ApplicationBatchResult -Result $state.Result -ReportInfo $reportInfo -NoPause:(-not $pauseForResults) `
+                        -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                    $pendingBatchReceipt=$null
+                    if($pauseForResults){$again=$returnToMenu;if($again){$startPage='Main'}}
+                }
             }
             if ($sdResult) {
                 if ($sdResult.Cancelled) {$exitCode=137}
                 if ($sdResult.Failed) {$exitCode=1}
-                if ($pendingSdReceipt) {
-                    # Review before an interactive launcher can close. Exiting
-                    # also leaves the receipt on the restored primary screen.
-                    $canResume=($navigation -eq 'Back' -and -not $sdResult.Failed -and -not $deferredFailures.Count)
-                    if ($interactiveScreen -and -not $originalArguments.NoPause) {
-                        $destination=if($canResume){'SD'}else{'Exit'}
-                        $resumeSd=Read-ApplicationSdResult -Result $sdResult -Destination $destination `
-                            -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
-                        if ($canResume) {
-                            if ($resumeSd) {$pendingSdReceipt=$null} else {$navigation='Exit'}
-                        }
-                    } elseif ($canResume) {
-                        # NoPause returns immediately. Print outside the
-                        # alternate screen before the next menu starts.
-                        if ($consoleScreen) {$consoleScreen.Dispose();$consoleScreen=$null}
-                        Write-ApplicationResultText -Lines @(Get-ApplicationSdResultLines $sdResult)
-                        $pendingSdReceipt=$null
-                    }
-                } else {
+                if (-not $menu -or -not $pendingSdReceipt -or (-not $sdResult.Cancelled -and -not $navigation)) {
                     $returnToMenu=Show-ApplicationSdResult -Result $sdResult -NoPause:($sdResult.Cancelled -or $navigation -or $originalArguments.NoPause -or -not $menu) `
-                        -NoAnimation:$originalArguments.NoAnimation -NoColor:$originalArguments.NoColor -DisplayEffect $displayEffect
+                        -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                    $pendingSdReceipt=$null
                     if ($menu) {$selectedOnionRoot=$null;$Entry='Playlist';$startPage='Main';$again=($returnToMenu -and -not $sdResult.Cancelled)}
                 }
+            }
+            if ($pendingSdReceipt -or $pendingBatchReceipt) {
+                # Read only after the worker and its relay have stopped. On exit
+                # leave a copy on the caller's primary screen as well.
+                $canResume=($navigation -eq 'Back' -and $exitCode -ne 1 -and -not $deferredFailures.Count)
+                if ($interactiveScreen -and -not $originalArguments.NoPause) {
+                    $destination=if(-not $canResume){'Exit'}elseif($pendingSdReceipt){'SD'}else{'Settings'}
+                    if ($pendingSdReceipt) {
+                        $resume=Read-ApplicationSdResult -Result $sdResult -Destination $destination `
+                            -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                    } else {
+                        $resume=Read-ApplicationBatchResult -Result $pendingBatchReceipt -ReportInfo $reportInfo `
+                            -Destination $destination -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                    }
+                    if ($canResume -and -not $resume) {$navigation='Exit';$canResume=$false}
+                } elseif ($canResume) {
+                    if ($pendingBatchReceipt) {Write-ApplicationResultText -Lines @(Get-ApplicationBatchResultLines $pendingBatchReceipt $reportInfo)}
+                    else {Write-ApplicationResultText -Lines @(Get-ApplicationSdResultLines $sdResult)}
+                }
+                if ($canResume) {$pendingSdReceipt=$null;$pendingBatchReceipt=$null}
             }
             if($navigation) {
                 $nextBatchSelection=$null
@@ -792,6 +807,7 @@ function Invoke-ApplicationHost {
                 try {
                     foreach ($message in $deferredFailures) {Write-Host $message -ForegroundColor Red}
                     if ($pendingSdReceipt) {Write-ApplicationResultText -Lines @(Get-ApplicationSdResultLines $pendingSdReceipt)}
+                    if ($pendingBatchReceipt) {Write-ApplicationResultText -Lines @(Get-ApplicationBatchResultLines $pendingBatchReceipt $reportInfo)}
                     foreach ($message in $deferredWarnings) {
                         if($null -ne $serviceCleanupFailure){Write-Warning $message -WarningAction Continue}
                         else {Write-Warning $message}

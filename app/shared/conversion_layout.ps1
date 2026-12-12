@@ -1,5 +1,6 @@
 # Shared Auto, ZIP, loose-file and per-game-folder layouts for C64 and ZX.
 . (Join-Path $PSScriptRoot '../onion/core_support.ps1')
+. (Join-Path $PSScriptRoot 'output_safety.ps1')
 
 function Assert-ConversionRelativeName([string]$Name) {
     if ([string]::IsNullOrWhiteSpace($Name) -or [IO.Path]::IsPathRooted($Name) -or $Name.Contains('\') -or $Name.IndexOfAny([char[]]":`r`n") -ge 0) {throw 'Unsafe conversion output name.'}
@@ -121,7 +122,10 @@ function Get-ConversionGameIdentity([string]$Relative,[bool]$Archive) {
         $found=[regex]::Matches($title,$pattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
         if ($found.Count -eq 1) {
             $tag=$found[0].Groups[1].Value.ToLowerInvariant();$title=[regex]::Replace([regex]::Replace($title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant),'\s{2,}',' ').Trim()
-            if (-not $title -and $parent) {
+            if (-not $title) {
+                if (-not $parent) {
+                    throw ('Unsafe conversion output name. Add a game title before '+(ConvertTo-SafeExternalLine $relative)+' or move the file into a named game folder.')
+                }
                 # A label-only filename uses its game folder, just like Disc 1.
                 $usedFolderTitle=$true
                 $title=[IO.Path]::GetFileName($parent);$parent=([string][IO.Path]::GetDirectoryName($parent)).Replace('\','/')
@@ -154,7 +158,7 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}
         if ($file.Attributes -band [IO.FileAttributes]::Directory) {$pending.Push($file.FullName);continue}
         if ($file.Extension -notin @('.zip')+$extensions) {continue}
-        $entries=New-Object 'System.Collections.Generic.List[object]';$errorText='';$archive=$null
+        $entries=[Collections.Generic.List[object]]::new();$errorText='';$archive=$null;$hasMedia=$false
         try {
             if ($file.Extension -ieq '.zip') {
                 $archive=Open-ArchiveWithBudget -Path $file.FullName -Profile Floppy
@@ -162,13 +166,15 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
                     if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {continue}
                     $name=$entry.FullName.Replace('\','/');Assert-ConversionRelativeName $name
                     $convert=[IO.Path]::GetExtension($name) -in $extensions
+                    if ($convert) {$hasMedia=$true}
                     $entries.Add([pscustomobject]@{InputPath=$file.FullName;Type='Zip';EntryName=$entry.FullName;InputName=$name;Name=$name;Converter='';Media=$convert;Error='';SourceBlockReason=''})
                 }
             } else {
                 if ($file.Length -gt 512MB) {throw 'Disk image exceeds the 512 MiB input limit.'}
+                $hasMedia=$true
                 $entries.Add([pscustomobject]@{InputPath=$file.FullName;Type='Loose';EntryName=$null;InputName=$file.Name;Name=$file.Name;Converter='';Media=$true;Error='';SourceBlockReason=''})
             }
-            if (@($entries | Where-Object {$_.Media}).Count -eq 0) {$errorText='No supported disk images in this input.'}
+            if (-not $hasMedia) {$errorText='No supported disk images in this input.'}
         } catch {$errorText=$_.Exception.Message} finally {if ($archive) {$archive.Dispose()}}
         if ($entries.Count -eq 0) {$entries.Add([pscustomobject]@{InputPath=$file.FullName;Type=$(if ($file.Extension -ieq '.zip') {'Zip'} else {'Loose'});EntryName=$null;InputName=$file.Name;Name=$file.Name;Converter='';Media=$false;Error=$errorText;SourceBlockReason=''})}
         foreach ($item in $entries) {
@@ -226,7 +232,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         if (-not $groups.ContainsKey($key)) {
             if ($groups.Count -ge 20000) {throw 'Conversion batch exceeds the game limit.'}
             $source=$identity.Stem;if ($archive) {$source=$relative}
-            $groups[$key]=[pscustomobject]@{Source=$source;SourceKey=$key;Stem=$identity.Stem;Items=(New-Object 'System.Collections.Generic.List[object]');Paths=@();Error=$identity.Error;SourceBlockReason='';Plan=$null}
+            $groups[$key]=[pscustomobject]@{Source=$source;SourceKey=$key;Stem=$identity.Stem;Items=[Collections.Generic.List[object]]::new();Paths=@();Error=$identity.Error;SourceBlockReason='';Plan=$null}
         }
         $group=$groups[$key]
         # An invariant title match can include distinct Windows spellings.
@@ -239,14 +245,16 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             $group.Source=$identity.Stem
             $group.SourceKey=$key
         }
-        $item | Add-Member NoteProperty DiskTag $identity.Tag -Force
+        $item.PSObject.Properties.Add([Management.Automation.PSNoteProperty]::new('DiskTag',$identity.Tag))
         if ($item.PSObject.Properties['Error'] -and $item.Error) {$group.Error=$item.Error}
         if ($item.SourceBlockReason) {$group.SourceBlockReason=$item.SourceBlockReason}
         $group.Items.Add($item)
     }
     $result=@($groups.Values | Sort-Object Source)
     foreach ($group in $result) {
-        $group.Items=@($group.Items | Sort-Object Name)
+        # Keep an array even when a single disk needs no sorting.
+        if ($group.Items.Count -eq 1) {$group.Items=$group.Items.ToArray()}
+        else {$group.Items=@($group.Items | Sort-Object Name)}
         # Reporting and source ownership need every distinct native spelling,
         # including inputs in a conservatively refused inferred-title group.
         if ($group.Items.Count -eq 1) {
@@ -257,7 +265,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             $sourcePaths=[Collections.Generic.SortedSet[string]]::new($pathComparer)
             $group.Paths=@($literalSources | Sort-Object | Where-Object {$sourcePaths.Add($_)})
         }
-        $names=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer);$tags=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $names=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer);$tags=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($item in $group.Items) {
             try {
                 Assert-ConversionRelativeName $item.Name
@@ -282,27 +290,26 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         }
         $folder=$Storage -eq 'Folders';$loose=($Storage -eq 'Loose' -or ($auto -and $group.Items[0].Type -eq 'Loose'));$relativeData=$group.Stem
         if ($Storage -eq 'Zip') {$relativeData+='.zip'}
-        $writes=New-Object 'System.Collections.Generic.List[object]'
+        $writes=[Collections.Generic.List[object]]::new();$primary=$null
         if ($loose) {
             $parent=([string][IO.Path]::GetDirectoryName($group.Stem)).Replace('\','/')
-            $firstDisk=$null
             foreach ($item in $group.Items) {
                 $name=$item.Name;if ($parent) {$name=$parent+'/'+$name}
-                $writes.Add([pscustomobject]@{Name=$name;Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $name));Folder=$false;Role='Data';MemberName=$item.Name})
-                if ($item.Media -and $null -eq $firstDisk) {$firstDisk=$name}
+                $write=[pscustomobject]@{Name=$name;Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $name));Folder=$false;Role='Data';MemberName=$item.Name}
+                $writes.Add($write)
+                # Report a disk path even when a companion sorts before every disk.
+                if ($item.Media -and $null -eq $primary) {$primary=$write}
             }
-            # Report a disk path even when a companion sorts before every disk.
-            if ($null -ne $firstDisk) {$relativeData=$firstDisk}
-            elseif ($writes.Count) {$relativeData=$writes[0].Name}
         } else {$writes.Add([pscustomobject]@{Name=$relativeData;Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $relativeData));Folder=$folder;Role='Data';MemberName=$null})}
-        $group.Plan=[pscustomobject]@{Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $relativeData));RelativeData=$relativeData;LooseFiles=$loose;DataWrites=$writes.ToArray()}
+        if ($null -eq $primary) {$primary=$writes[0]}
+        $group.Plan=[pscustomobject]@{Destination=$primary.Destination;RelativeData=$primary.Name;LooseFiles=$loose;DataWrites=$writes.ToArray()}
     }
     $owners=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer)
     foreach ($group in $result) {
         # Skipped or invalid inputs cannot write outputs or claim their paths.
         if ($group.Error) {continue}
         foreach ($write in $group.Plan.DataWrites) {
-            $path=$write.Destination.TrimEnd('\','/');if (-not $owners.ContainsKey($path)) {$owners[$path]=New-Object 'System.Collections.Generic.List[object]'};$owners[$path].Add($group)
+            $path=$write.Destination.TrimEnd('\','/');if (-not $owners.ContainsKey($path)) {$owners[$path]=[Collections.Generic.List[object]]::new()};$owners[$path].Add($group)
         }
     }
     # Keep the latest event per path, then visit each owner list once. Repeated

@@ -598,8 +598,8 @@ function Get-ApplicationSdResultModel {
 
 function Read-ApplicationSdResult {
     param([Parameter(Mandatory=$true)]$Result,[switch]$NoAnimation,[switch]$NoColor,
-          [ValidateSet('CRT','Smooth')][string]$DisplayEffect='CRT')
-    Read-ApplicationResult -Lines @(Get-ApplicationSdResultLines $Result) -Title 'Onion SD setup / results' `
+          [ValidateSet('CRT','Smooth')][string]$DisplayEffect='CRT',[ValidateSet('Main','SD','Exit')][string]$Destination='Main')
+    Read-ApplicationResult -Destination $Destination -Lines @(Get-ApplicationSdResultLines $Result) -Title 'Onion SD setup / results' `
         -SectionHeadings @('Verified original config backups:','Incomplete or unverified backups; do not restore:') `
         -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $DisplayEffect
 }

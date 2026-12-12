@@ -481,16 +481,14 @@ function Invoke-ApplicationHost {
     if (-not $explicitStorage -and $Entry -in 'C64','ZX') {
         $startPage=$Entry;$Entry='Playlist';$menu=$true
     }
-    $consoleScreen=$null;$session=$null
+    $consoleScreen=$null;$session=$null;$pendingSdReceipt=$null
     $deferredFailures=New-Object 'System.Collections.Generic.List[string]'
     $deferredWarnings=New-Object 'System.Collections.Generic.List[string]'
     # One bounded diagnostic sink survives archive tasks and batch navigation.
     $archiveWarningSink=New-ApplicationArchiveWarningSink
     try {
-        if (($menu -or $Arguments.Preview) -and $Host.Name -eq 'ConsoleHost' -and
-            -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
-            $consoleScreen=[OptiMiyoo.ApplicationConsoleWindow]::OpenScreen()
-        }
+        $interactiveScreen=(($menu -or $Arguments.Preview) -and $Host.Name -eq 'ConsoleHost' -and
+            -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
         $displayEffect='CRT';if ($Arguments.DisplayEffect) {$displayEffect=[string]$Arguments.DisplayEffect}
         $NoAnimation=[bool]$originalArguments.NoAnimation;$NoColor=[bool]$originalArguments.NoColor
         $sdProgress={param($Stage,$Detail,$Completed,$Total,$Unit)
@@ -501,6 +499,9 @@ function Invoke-ApplicationHost {
         $again=$true;$exitCode=1;$selectedOnionRoot=$null;$resumeSelection=$null;$nextBatchSelection=$null
         if ($Entry -eq 'SD') {$selectedOnionRoot=$originalArguments.OnionRoot}
         while ($again) {
+            if ($interactiveScreen -and -not $consoleScreen) {
+                $consoleScreen=[OptiMiyoo.ApplicationConsoleWindow]::OpenScreen()
+            }
             $again=$false;$session=$null;$broker=$null;$native=$null;$state=$null;$sd=$null;$sdResult=$null;$reportInfo=$null
             $sdOwner=[pscustomobject]@{Session=$null}
             $brokerOwner=[pscustomobject]@{Session=$null}
@@ -645,6 +646,10 @@ function Invoke-ApplicationHost {
                     $script:DisplayEffect=$displayEffect
                     Initialize-Display;$progressDisplay=$true
                     $sdResult=Complete-ApplicationSdSession -Session $sd -Progress $sdProgress -ApplicationSession $session
+                    if ($menu -and $sdResult.Cancelled -and ($sdResult.Changed -or $sdResult.Failed -or
+                        $sdResult.VerifiedBackups -or $sdResult.UnverifiedBackups)) {
+                        $pendingSdReceipt=$sdResult
+                    }
                 }
                 if ($state.NextOnionRoot) {$selectedOnionRoot=$state.NextOnionRoot;$Entry='SD';$again=$true}
                 if($state.NextBatchSelection){
@@ -732,9 +737,29 @@ function Invoke-ApplicationHost {
             if ($sdResult) {
                 if ($sdResult.Cancelled) {$exitCode=137}
                 if ($sdResult.Failed) {$exitCode=1}
-                $returnToMenu=Show-ApplicationSdResult -Result $sdResult -NoPause:($sdResult.Cancelled -or $navigation -or $originalArguments.NoPause -or -not $menu) `
-                    -NoAnimation:$originalArguments.NoAnimation -NoColor:$originalArguments.NoColor -DisplayEffect $displayEffect
-                if ($menu) {$selectedOnionRoot=$null;$Entry='Playlist';$startPage='Main';$again=($returnToMenu -and -not $sdResult.Cancelled)}
+                if ($pendingSdReceipt) {
+                    # Review before an interactive launcher can close. Exiting
+                    # also leaves the receipt on the restored primary screen.
+                    $canResume=($navigation -eq 'Back' -and -not $sdResult.Failed -and -not $deferredFailures.Count)
+                    if ($interactiveScreen -and -not $originalArguments.NoPause) {
+                        $destination=if($canResume){'SD'}else{'Exit'}
+                        $resumeSd=Read-ApplicationSdResult -Result $sdResult -Destination $destination `
+                            -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                        if ($canResume) {
+                            if ($resumeSd) {$pendingSdReceipt=$null} else {$navigation='Exit'}
+                        }
+                    } elseif ($canResume) {
+                        # NoPause returns immediately. Print outside the
+                        # alternate screen before the next menu starts.
+                        if ($consoleScreen) {$consoleScreen.Dispose();$consoleScreen=$null}
+                        Write-ApplicationResultText -Lines @(Get-ApplicationSdResultLines $sdResult)
+                        $pendingSdReceipt=$null
+                    }
+                } else {
+                    $returnToMenu=Show-ApplicationSdResult -Result $sdResult -NoPause:($sdResult.Cancelled -or $navigation -or $originalArguments.NoPause -or -not $menu) `
+                        -NoAnimation:$originalArguments.NoAnimation -NoColor:$originalArguments.NoColor -DisplayEffect $displayEffect
+                    if ($menu) {$selectedOnionRoot=$null;$Entry='Playlist';$startPage='Main';$again=($returnToMenu -and -not $sdResult.Cancelled)}
+                }
             }
             if($navigation) {
                 $nextBatchSelection=$null
@@ -766,6 +791,7 @@ function Invoke-ApplicationHost {
             finally {
                 try {
                     foreach ($message in $deferredFailures) {Write-Host $message -ForegroundColor Red}
+                    if ($pendingSdReceipt) {Write-ApplicationResultText -Lines @(Get-ApplicationSdResultLines $pendingSdReceipt)}
                     foreach ($message in $deferredWarnings) {
                         if($null -ne $serviceCleanupFailure){Write-Warning $message -WarningAction Continue}
                         else {Write-Warning $message}

@@ -809,6 +809,11 @@ function Read-PlayStationCueText([string]$Path,[IO.Compression.ZipArchive]$Archi
         if ($unsafeEncoding) {
             throw ('PlayStation CUE text must be UTF-8 without a byte-order mark for PCSX ReARMed: '+$name+'. Save the CUE as UTF-8 without a byte-order mark, then retry. Original files kept.')
         }
+        # PCSX reads through LF. A bare CR between lines leaves the next
+        # command inside the preceding record, even when our reader sees it.
+        if ($text -cmatch '\r(?!\n|\z)') {
+            throw ('PlayStation CUE line endings must use LF or CRLF for PCSX ReARMed: '+$name+'. Save with consistent line endings and retry. Original files kept.')
+        }
         # The shared reader serves cores that accept mixed-case commands.
         # PCSX ReARMed compares the FILE token literally; keep filenames intact.
         foreach ($line in [regex]::Split($text,'\r\n|\r|\n')) {
@@ -824,6 +829,12 @@ function Read-PlayStationCueText([string]$Path,[IO.Compression.ZipArchive]$Archi
                     ($quotedGap.Success -and $quotedGap.Groups[1].Value -cmatch '[^ \t\f\v]')) {
                     throw ('PlayStation CUE FILE commands require compatible ASCII spacing for PCSX ReARMed: '+$name+'. Use spaces before FILE and after the keyword, with ASCII whitespace before quoted filenames; keep filename spelling unchanged. Original files kept.')
                 }
+            }
+            # PREGAP has its own time field. A tab can follow the required
+            # space, but it cannot delimit the command for the core.
+            if ($line -cmatch '^\s*[Pp][Rr][Ee][Gg][Aa][Pp](?=\s|$)' -and
+                $line -cnotmatch '^ *PREGAP [ \t\f\v]*\S') {
+                throw ('PlayStation CUE PREGAP requires uppercase PREGAP, ordinary space indentation and a space before its time for PCSX ReARMed: '+$name+'. Original files kept.')
             }
             if ($line -cmatch '^(\s*)([Tt][Rr][Aa][Cc][Kk]|[Ii][Nn][Dd][Ee][Xx])(?=\s|$)') {
                 # PCSX matches these track commands literally after splitting at ordinary spaces.

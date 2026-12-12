@@ -310,8 +310,9 @@ function Get-OnionCoreSupport($Profile,[string]$SdRoot,[string]$Extension,[switc
         $configText=Read-OptiTextFile $result.ConfigPath 1MB 'config.json' $SdRoot
         # Property enumeration must not turn an array into an apparent config.
         if ($configText -cnotmatch '\A[ \t\r\n]*\{') {throw 'SD config must contain one JSON object.'}
-        $config=$configText | ConvertFrom-Json
-        if ($config.launch -isnot [string] -or -not [StringComparer]::OrdinalIgnoreCase.Equals($config.launch,'launch.sh')) {throw 'Custom launch filename; the selected core cannot be verified automatically.'}
+        # Converting the object to PowerShell properties can hide duplicate keys.
+        $launchName=(Get-OnionConfigStringSpan -Raw $configText -Property launch).Value
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals($launchName,'launch.sh')) {throw 'Custom launch filename; the selected core cannot be verified automatically.'}
         $launch=Read-OptiTextFile $result.LaunchPath 256KB 'launch.sh' $SdRoot
         $result.Core=Get-SelectedRetroArchCore $launch
         if ($result.Core -notin @($Profile.SupportedCores)) {
@@ -354,10 +355,10 @@ function Get-PlaylistSupport($Profile,[string]$SdRoot) {
     return Get-OnionCoreSupport $Profile $SdRoot $Profile.Playlist -Playlist
 }
 
-function Get-OnionExtensionValueSpan([string]$Raw) {
-    # Walk JSON tokens rather than searching text: escaped names and unrelated
-    # nested extlist properties must never redirect the config edit. Token
-    # alternatives are disjoint; nesting and the caller's byte limit bound work.
+function Get-OnionConfigStringSpan([string]$Raw,[ValidateSet('launch','extlist')][string]$Property) {
+    # Decode names before checking uniqueness. Only the requested root string
+    # can select the launcher or identify the span to edit in the config.
+    $description=if($Property -ceq 'launch'){'launch filename'}else{'extension list'}
     $token=New-Object regex('\G[ \t\r\n]*(?:(?<String>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")|(?<Number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|(?<Literal>true|false|null)|(?<Punctuation>[{}\[\],:])|(?<End>\z))')
     $stack=New-Object 'Collections.Generic.List[object]'
     $position=0;if($Raw.Length -gt 0 -and $Raw[0] -eq [char]0xFEFF){$position=1}
@@ -393,8 +394,8 @@ function Get-OnionExtensionValueSpan([string]$Raw) {
                 if($punctuation -cne ','){throw 'SD config contains an invalid JSON object separator.'}
                 $frame.State='Key';continue
             }
-            if($stack.Count -eq 1 -and [StringComparer]::Ordinal.Equals($frame.Key,'extlist')) {
-                if(-not $string.Success){throw 'SD config extension list must be a JSON string.'}
+            if($stack.Count -eq 1 -and [StringComparer]::Ordinal.Equals($frame.Key,$Property)) {
+                if(-not $string.Success){throw "SD config $description must be a JSON string."}
                 $target=[pscustomobject]@{Start=($string.Index+1);End=($string.Index+$string.Length-1);Value=[regex]::Unescape($string.Value.Substring(1,$string.Length-2))}
             }
         } else {
@@ -412,7 +413,7 @@ function Get-OnionExtensionValueSpan([string]$Raw) {
         if($punctuation -ceq '{'){$stack.Add(@{Kind='Object';State='KeyOrEnd';Key=$null;Keys=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))})}
         else {$stack.Add(@{Kind='Array';State='ValueOrEnd'})}
     }
-    if(-not $rootSeen -or $stack.Count -ne 0 -or $null -eq $target){throw 'SD config does not contain one unambiguous top-level extension list.'}
+    if(-not $rootSeen -or $stack.Count -ne 0 -or $null -eq $target){throw "SD config does not contain one unambiguous top-level $description."}
     return $target
 }
 
@@ -426,7 +427,7 @@ function Test-OnionExtensionJson([string]$Encoded,[string]$Expected) {
 function Get-OnionConfigExtensionData([byte[]]$Original) {
     if($Original.Length -gt 1048576){throw 'config.json exceeds the supported 1 MiB text limit.'}
     $utf8=New-Object Text.UTF8Encoding($false,$true);$raw=$utf8.GetString($Original)
-    $value=Get-OnionExtensionValueSpan $raw
+    $value=Get-OnionConfigStringSpan -Raw $raw -Property extlist
     $encoded=$raw.Substring($value.Start,$value.End-$value.Start)
     if(-not (Test-OnionExtensionJson $encoded $value.Value)){throw 'SD config does not have a valid top-level extension list.'}
     return [pscustomobject]@{Raw=$raw;Span=$value;Encoding=$utf8}

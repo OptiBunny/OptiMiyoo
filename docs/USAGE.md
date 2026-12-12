@@ -98,6 +98,11 @@ stops to avoid leaving a broken reference. Keep the original ZIP. Prepare a
 copy without the affected CUE and update the CUE to match the converted file
 before using it. Preserve spaces in filenames, including nonbreaking spaces.
 
+When a loose disk in `SRC` has only a label such as `(Disc 1).nib`, give it
+a game title before choosing **ZIPs**, **Folders** or **Loose files**. Rename it
+to `Game (Disc 1).nib` or put it in `SRC\Game\(Disc 1).nib`. Use the same
+title for the other disks in that game. **Auto** keeps the original layout.
+
 ### C64 converter: C
 
 1. [Prepare a batch](#prepare-a-batch) with C64 NIB or NBZ images in `SRC`,
@@ -209,10 +214,14 @@ Cleanup warnings for temporary publication folders also include their locations
 in the output details and saved reports, even if a job failed or was cancelled.
 Review those locations before removing leftover files.
 
-While preparing or processing a batch, **B / Esc** stops and returns to settings;
-**Q** stops and quits. **Ctrl+C** also requests a stop and closes the app. An update
-already being saved may finish first. Stopping does not undo completed work: saved
-outputs stay saved, and originals already removed are not restored.
+To stop a batch and return to its settings, press **B / Esc**. To stop and
+quit, press **Q** or **Ctrl+C**. A file already being saved may finish first.
+Saved outputs stay in `DST`. Stopping cannot restore originals already removed.
+
+If the results screen appears, check the saved files and the counts of
+originals removed or kept. Use **> / <** to find the report and log paths.
+Press **Enter** to continue to the destination shown at the bottom. If you
+asked to quit or the batch failed, this closes the app.
 
 ### Privacy and sharing reports
 
@@ -274,10 +283,14 @@ Other file types and the game files themselves stay unchanged. Setup does not
 check, install, or switch emulator cores. The menu's support notes explain which
 cores can use the enabled files.
 
-After Apply, the results show what was enabled or disabled. **Already on/off**
-means no change was needed. A partly enabled system stays as it was unless you
-toggle it. Use **> / <** to page through long results, including verified backup
-paths. **Enter / B / Esc** returns to the main menu; **Q** exits.
+After **Apply**, check each system in the results. **Already on/off** means
+no change was needed. If a line says **Retry setup**, the requested change
+didn't take effect. Reopen setup, check the current setting and select the
+change again for that system. A partly enabled system stays as it was unless
+you toggle it.
+
+Use **> / <** to page through long results, including verified backup paths.
+**Enter / B / Esc** returns to the main menu. **Q** exits.
 [Refresh Onion's game list](#copy-to-your-miyoo) after making changes.
 
 To stop setup after choosing **Apply**, press **B / Esc** to return to the SD

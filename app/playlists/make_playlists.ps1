@@ -1111,7 +1111,7 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
                 $key=[IO.Path]::GetFullPath($target.Destination).TrimEnd('\','/')
                 [void]$activeTargets.Add($key)
                 if ($seenWrites.Add($key)) {
-                    if (-not $writeOwners.ContainsKey($key)) {$writeOwners[$key]=New-Object 'System.Collections.Generic.List[int]'}
+                    if (-not $writeOwners.ContainsKey($key)) {$writeOwners[$key]=[Collections.Generic.List[int]]::new()}
                     $writeOwners[$key].Add($i)
                 }
             }
@@ -1121,7 +1121,7 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
                     $key=[IO.Path]::GetFullPath($target.Destination).TrimEnd('\','/')
                     if (-not $seenVisible.Add($key)) {continue}
                     if (-not $visibleOwners.ContainsKey($key)) {
-                        $visibleOwners[$key]=New-Object 'System.Collections.Generic.List[int]'
+                        $visibleOwners[$key]=[Collections.Generic.List[int]]::new()
                         $visibleKeys.Add($key)
                     }
                     $visibleOwners[$key].Add($i)
@@ -1141,7 +1141,7 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
                     }
                 }
                 if (-not $owners.ContainsKey($key)) {
-                    $owners[$key]=New-Object 'System.Collections.Generic.List[int]'
+                    $owners[$key]=[Collections.Generic.List[int]]::new()
                     $keys.Add($key)
                 }
                 $owners[$key].Add($i)
@@ -1176,6 +1176,11 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
             & $markOwners $writeOwners $WriterPath 'write' $visibleMessage
         }
     }
+    # The indexes are now complete. Adjacent siblings can reuse the same
+    # ancestor list, without reusing any filesystem decisions between passes.
+    # Every writer is in $owners. Retain the nearest-first conflict order.
+    $lastDirectory=$null
+    $candidateParents=[Collections.Generic.List[string]]::new()
     Show-PreparationProgress 'Checking output path conflicts' 'Checking shared paths and parent collections.' 0 $keys.Count 'paths'
     foreach ($key in $keys) {
         $participants=$null
@@ -1184,9 +1189,20 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
         # They conflict only with an actual output or a planned write; retain
         # absent candidates in the index so write/retirement overlaps still fail.
         if ($null -ne $participants -and $participants.Count -gt 1 -and $activeTargets.Contains($key)) {& $markOwners $owners $key 'ordinary' $message}
-        if ($visibleOwners.ContainsKey($key) -and $writeOwners.ContainsKey($key)) {& $rejectVisibleOverlap $key $key}
-        $parent=[IO.Path]::GetDirectoryName($key)
-        while ($parent) {
+        $isVisible=$visibleOwners.ContainsKey($key)
+        $isWrite=$writeOwners.ContainsKey($key)
+        if ($isVisible -and $isWrite) {& $rejectVisibleOverlap $key $key}
+        $directory=[IO.Path]::GetDirectoryName($key)
+        if (-not [StringComparer]::Ordinal.Equals($lastDirectory,$directory)) {
+            $lastDirectory=$directory
+            $candidateParents.Clear()
+            $parent=$directory
+            while ($parent) {
+                if ($owners.ContainsKey($parent) -or $visibleOwners.ContainsKey($parent)) {$candidateParents.Add($parent)}
+                $parent=[IO.Path]::GetDirectoryName($parent)
+            }
+        }
+        foreach ($parent in $candidateParents) {
             if ($null -ne $participants -and $owners.ContainsKey($parent) -and ($activeTargets.Contains($key) -or $activeTargets.Contains($parent))) {
                 $ancestors=$owners[$parent]
                 if ($participants.Count -gt 1 -or $ancestors.Count -gt 1 -or $participants[0] -ne $ancestors[0]) {
@@ -1194,9 +1210,8 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
                     & $markOwners $owners $parent 'ordinary' $message
                 }
             }
-            if ($visibleOwners.ContainsKey($key) -and $writeOwners.ContainsKey($parent)) {& $rejectVisibleOverlap $key $parent}
-            if ($writeOwners.ContainsKey($key) -and $visibleOwners.ContainsKey($parent)) {& $rejectVisibleOverlap $parent $key}
-            $parent=[IO.Path]::GetDirectoryName($parent)
+            if ($isVisible -and $writeOwners.ContainsKey($parent)) {& $rejectVisibleOverlap $key $parent}
+            if ($isWrite -and $visibleOwners.ContainsKey($parent)) {& $rejectVisibleOverlap $parent $key}
         }
         $checked++; Show-PreparationProgress 'Checking output path conflicts' $key $checked $keys.Count 'paths'
     }

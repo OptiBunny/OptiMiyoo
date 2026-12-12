@@ -93,6 +93,11 @@ If a set does not group or play as expected, check the [disc and tape names](#di
 Choose the converter for your source format. To group the converted files for
 disc swapping later, see [Make playlists after conversion](#make-playlists-after-conversion).
 
+If a CUE in a ZIP points to a disk whose extension would change, conversion
+stops to avoid leaving a broken reference. Keep the original ZIP. Prepare a
+copy without the affected CUE and update the CUE to match the converted file
+before using it. Preserve spaces in filenames, including nonbreaking spaces.
+
 ### C64 converter: C
 
 1. [Prepare a batch](#prepare-a-batch) with C64 NIB or NBZ images in `SRC`,
@@ -248,8 +253,13 @@ files in Onion's game list.
 Connect the card to your PC, choose **S**, and enter its drive or main folder,
 such as `E:\`. OptiMiyoo reads the existing `Emu` config files and shows which
 of the listed file types are **On**, **Off**, or **Partly enabled**. A system is
-**Unavailable** if its config is missing, unreadable, or invalid. An
-**Unfiltered** config already allows all file types and is left as it is.
+**Unavailable** if its config is missing, invalid, or locked by another app
+when OptiMiyoo tries to open it. An **Unfiltered** config already allows all
+file types and is left as it is.
+
+If a config opens but reading it fails, setup stops before showing the list.
+No settings have changed. Close any apps using the card, check the connection
+and try **S** again.
 
 - Type **1**, then **Enter**, to request **On** for all available systems. If
   all are already on or selected to turn on, it requests **Off** instead.
@@ -270,9 +280,14 @@ toggle it. Use **> / <** to page through long results, including verified backup
 paths. **Enter / B / Esc** returns to the main menu; **Q** exits.
 [Refresh Onion's game list](#copy-to-your-miyoo) after making changes.
 
-To stop setup after choosing **Apply**, press **B / Esc** to return to the SD path,
-or **Q** / **Ctrl+C** to exit. A config update already being saved may finish first.
-Completed changes and backups remain; review the current settings before retrying.
+To stop setup after choosing **Apply**, press **B / Esc** to return to the SD
+path or **Q** / **Ctrl+C** to exit. An update already being saved may finish
+first. Completed changes and backups remain on the card.
+
+If setup saved changes or backups, review the results before continuing.
+Use **> / <** to find the backup paths. Press **Enter** to continue to the
+destination shown at the bottom of the screen. If you asked to quit or a
+save failed, this closes the app. Check the current settings before retrying.
 
 ### Restore an SD configuration
 
@@ -316,6 +331,10 @@ Use UTF-8 for PlayStation CUEs. A UTF-8 byte-order mark is accepted before a
 short blank line or an introductory metadata line such as `REM` or `TITLE`.
 When a mark hides a command, save the CUE as UTF-8 without a byte-order mark
 and retry. Preparation preserves the original CUE bytes.
+
+Save PlayStation CUEs with Windows (CRLF) or Unix (LF) line endings. Old Mac
+(CR) endings can hide a track from the core. If your CUE uses `PREGAP`, use
+uppercase and ordinary spaces, for example `PREGAP 00:02:00`.
 
 Use uppercase `FILE` commands for PlayStation CUEs: PCSX ReARMed ignores
 lowercase or mixed-case spellings such as `file` and `FiLe`. If refused, change

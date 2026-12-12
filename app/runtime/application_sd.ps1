@@ -419,6 +419,16 @@ function Complete-ApplicationSdSession {
                 $reason=$file.FilterReason
                 # With no explicit selection, setup tries enabling each installed config.
                 if(-not $state.SelectionFinalized -and $file.EnableLimitReason){$reason=$file.EnableLimitReason}
+                # A worker can skip a staged config it cannot read. Compare the
+                # approved patch with the original before saying "Already on/off".
+                if(-not $reason -and $null -ne $file.Expected -and -not [OptiMiyoo.OnionPathLease]::SameBytes($file.Expected,$file.Bytes)){
+                    $reason=switch($before){
+                        'On' {'Still on. Retry setup.'}
+                        'Off' {'Still off. Retry setup.'}
+                        'Partial' {'Still partly enabled. Retry setup.'}
+                        default {'Change not applied. Retry setup.'}
+                    }
+                }
                 $skipped++;$results.Add([pscustomobject]@{System=$file.Folder;State='Kept';FileTypeState=$before;Failed=$false;Reason=$reason});continue
             }
             $after=Get-ApplicationSdFileTypeState $file.Expected $file.Extensions

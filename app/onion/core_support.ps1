@@ -489,9 +489,11 @@ function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]
     }
     # Match the exact extension tokens used by state detection and removal.
     # Linguistic membership can ignore characters inside a different token.
-    $existing=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach($extension in @($decoded -split '\|')){[void]$existing.Add($extension)}
-    $missing=@($Extensions | Where-Object {-not $existing.Contains($_)})
+    $missing=@()
+    if($Extensions.Count -gt 0){
+        $existing=[Collections.Generic.HashSet[string]]::new($decoded.Split([char]'|'),[StringComparer]::OrdinalIgnoreCase)
+        $missing=@($Extensions | Where-Object {-not $existing.Contains($_)})
+    }
     if($missing.Count -eq 0 -and $retained -ceq $encoded){return ,$Original}
     $addition=$missing -join '|'
     if($addition.Length -eq 0 -and -not $keptExtension){
@@ -517,8 +519,7 @@ function Get-OnionExtensionListAssessment([string]$ExtensionList,[string[]]$Exte
         [void]$requested.Add($extension)
     }
     if($ExtensionList.Length -eq 0){return [pscustomobject]@{State='Unfiltered';OffWouldClearFilter=$false}}
-    $present=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach($extension in @($ExtensionList -split '\|')){[void]$present.Add($extension)}
+    $present=[Collections.Generic.HashSet[string]]::new($ExtensionList.Split([char]'|'),[StringComparer]::OrdinalIgnoreCase)
     $found=0;foreach($extension in $requested){if($present.Contains($extension)){$found++}}
     $state='Off'
     $offWouldClearFilter=$false

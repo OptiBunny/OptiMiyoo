@@ -37,6 +37,16 @@ function Resolve-ConversionDescriptorTarget([string]$DescriptorName,[string]$Ref
     return ($parts.ToArray() -join '/')
 }
 
+function Get-ConversionCueReference([string]$Line,[string]$InvalidMessage) {
+    # Match the playlist reader's ASCII command and unquoted separators.
+    # Conversion has its own path rules for relative and existing descriptors.
+    if($Line -cmatch '^\s*[Ff][Ii][Ll][Ee](?:\s+"([^"]+)"\s+|[ \t\r\n\f\v]+([^" \t\r\n\f\v]+)[ \t\r\n\f\v]+)\S+\s*$'){
+        if($Matches[1]){return $Matches[1]}
+        return $Matches[2]
+    }
+    if($Line -cmatch '^\s*[Ff][Ii][Ll][Ee]\b'){throw $InvalidMessage}
+}
+
 function Assert-ConversionDescriptorTargets([string]$Text,[string]$DescriptorName,$RenamedNames,[switch]$Utf8Preamble) {
     if(-not $RenamedNames -or -not $RenamedNames.Count){return}
     $cue=[IO.Path]::GetExtension($DescriptorName) -ieq '.cue'
@@ -48,9 +58,8 @@ function Assert-ConversionDescriptorTargets([string]$Text,[string]$DescriptorNam
         $literalPreamble=$Utf8Preamble -and $lineNumber -eq 0;$lineNumber++
         if($line.Length -gt 8192){throw ('Supplied conversion descriptor contains an overlong line: '+$DescriptorName)}
         if($cue){
-            if($line -notmatch '^\s*FILE\b'){continue}
-            if($line -notmatch '^\s*FILE\s+(?:"([^"]+)"|(\S+))\s+\S+\s*$'){throw ('Supplied conversion descriptor has an unreadable FILE reference: '+$DescriptorName)}
-            $reference=$Matches[1];if(-not $reference){$reference=$Matches[2]}
+            $reference=Get-ConversionCueReference $line ('Supplied conversion descriptor has an unreadable FILE reference: '+$DescriptorName)
+            if($null -eq $reference){continue}
             if(++$references -gt 1024){throw ('Supplied conversion descriptor exceeds its reference limit: '+$DescriptorName)}
             $candidates=@($reference)
         }else{
@@ -412,9 +421,8 @@ function Get-ConversionCueDependencies([string]$Path,[string]$Root,$DescriptorCa
     if($lines.Count -gt 16384){throw 'Existing CUE exceeds the supported line count; output kept.'}
     foreach($line in $lines){
         if($line.Length -gt 8192){throw 'Existing CUE contains an overlong line; output kept.'}
-        if($line -notmatch '^\s*FILE\b'){continue}
-        if($line -notmatch '^\s*FILE\s+(?:"([^"]+)"|(\S+))\s+\S+\s*$'){throw 'An existing CUE has an unreadable FILE reference; output kept.'}
-        $track=$Matches[1];if(-not $track){$track=$Matches[2]}
+        $track=Get-ConversionCueReference $line 'An existing CUE has an unreadable FILE reference; output kept.'
+        if($null -eq $track){continue}
         if(++$count -gt 1024){throw 'Existing CUE exceeds the supported reference limit.'}
         $track=$track.Replace('/','\')
         if($track.StartsWith('\\?\',[StringComparison]::Ordinal) -or $track.StartsWith('\\.\',[StringComparison]::Ordinal)){throw 'An existing CUE has an unsupported device path; output kept.'}

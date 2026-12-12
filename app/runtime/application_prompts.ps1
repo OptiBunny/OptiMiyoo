@@ -341,7 +341,7 @@ function Get-ApplicationResultModel {
 function Read-ApplicationResult {
     param([Parameter(Mandatory=$true)][AllowEmptyString()][string[]]$Lines,[Parameter(Mandatory=$true)][string]$Title,
           [string[]]$SectionHeadings=@(),[switch]$NoAnimation,[switch]$NoColor,
-          [ValidateSet('CRT','Smooth')][string]$DisplayEffect='CRT')
+          [ValidateSet('CRT','Smooth')][string]$DisplayEffect='CRT',[ValidateSet('Main','SD','Exit')][string]$Destination='Main')
     $previousEffect=$script:DisplayEffect;$display=$false;$page=0;$anchor=-1L;$inputText='';$previousControlC=$null
     $resultLayout=$null;$layoutKey=$null
     try {
@@ -360,6 +360,8 @@ function Read-ApplicationResult {
                 $layoutKey=$currentKey
             }
             $model=Get-ApplicationResultPage -Layout $resultLayout -Page $page -Anchor $anchor
+            if($Destination -eq 'SD'){$model.Prompt='Enter / B / Esc: SD path | Q: Exit'}
+            elseif($Destination -eq 'Exit'){$model.Prompt='Enter / B / Esc / Q: Exit'}
             $answer=Read-ApplicationConsoleChoice $model -ReturnOnResize -InitialText $inputText -EscapeValue 'B' -ImmediateChoices @('B','Q','>','<') -LiteralRows
             if($answer -isnot [string] -and $answer.Resized) {$page=$model.Page;if($anchor -lt 0){$anchor=$model.Anchor};$inputText=$answer.InputText;continue}
             $inputText=''

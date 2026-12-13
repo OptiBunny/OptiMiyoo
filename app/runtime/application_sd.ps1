@@ -382,6 +382,31 @@ function Get-ApplicationSdFileTypeState([byte[]]$Bytes,[string[]]$Extensions) {
     catch{return 'Unknown'}
 }
 
+# Fatal errors bypass the results page. Keep exact recovery paths visible
+# there too, without suggesting an unverified backup or repeating the one
+# already named in explicit restoration instructions.
+function Get-ApplicationSdRecoverySummary($State,[int]$Changed,[string]$NamedBackup='') {
+    $summary=' Completed config updates kept: '+$Changed+'.'
+    foreach($backup in $State.UnverifiedBackups){
+        $summary+=' Do not restore from incomplete or unverified backup: '+$backup.Path+'.'
+    }
+    foreach($backup in $State.VerifiedBackups){
+        if(-not [StringComparer]::Ordinal.Equals($backup.Path,$NamedBackup)){
+            $summary+=' Verified original config backup: '+$backup.Path+'.'
+        }
+    }
+    return $summary
+}
+
+function New-ApplicationSdCleanupFailure($State,[int]$Changed,$Failures) {
+    if(-not $State.VerifiedBackups.Count -and -not $State.UnverifiedBackups.Count){return $Failures[0]}
+    $cause=$Failures[0].Exception
+    $message='SD setup cleanup failed.'+(Get-ApplicationSdRecoverySummary $State $Changed)+' Cleanup error: '+$cause.Message
+    $failure=[IO.IOException]::new($message,$cause)
+    $failure.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($Failures | ForEach-Object {$_.Exception.Message})
+    return $failure
+}
+
 function Complete-ApplicationSdSession {
     param([Parameter(Mandatory=$true)]$Session,[scriptblock]$Progress,$ApplicationSession=$null)
     $state=Get-ApplicationSdState $Session
@@ -432,6 +457,9 @@ function Complete-ApplicationSdSession {
                 $skipped++;$results.Add([pscustomobject]@{System=$file.Folder;State='Kept';FileTypeState=$before;Failed=$false;Reason=$reason});continue
             }
             $after=Get-ApplicationSdFileTypeState $file.Expected $file.Extensions
+            # Reading a large config can take time. Honor a stop that arrived
+            # during the read before starting this backup and write as a unit.
+            if(Test-ApplicationSdCancellation $ApplicationSession){$cancelled=$true;break}
             $writeLease=$null;$backupLease=$null;$backupDirectoryLease=$null;$writeStarted=$false;$restored=$false;$writeFailure=$null
             $failureStep='Could not open config.json for writing.'
             try {
@@ -467,8 +495,7 @@ function Complete-ApplicationSdSession {
                     try{& $script:ApplicationSdModule {param($stream,$bytes)Write-OnionBytesVerified $stream $bytes 'Restored config'} $writeLease.Stream $file.Bytes;$restored=$true}
                     catch{
                         $recovery='SD restoration failed; restore '+$file.Path+' from verified backup '+$backupPath+' before using this card.'
-                        $recovery+=' Completed config updates kept: '+$changed+'.'
-                        foreach($unverified in $state.UnverifiedBackups){$recovery+=' Do not restore from incomplete or unverified backup: '+$unverified.Path+'.'}
+                        $recovery+=Get-ApplicationSdRecoverySummary $state $changed $backupPath
                         throw $recovery
                     }
                 }
@@ -498,12 +525,11 @@ function Complete-ApplicationSdSession {
                     $message='SD config update failed for '+$file.Path+'.'
                     if($restored){$message+=' Original settings were restored.'}
                     else{$message+=' This config was not updated.'}
-                    $message+=' Completed config updates kept: '+$changed+'.'
-                    foreach($unverified in $state.UnverifiedBackups){$message+=' Do not restore from incomplete or unverified backup: '+$unverified.Path+'.'}
+                    $message+=Get-ApplicationSdRecoverySummary $state $changed
                     $message+=' Write error: '+$writeFailure.Exception.Message
                     throw [IO.IOException]::new($message,$writeFailure.Exception)
                 }
-                throw $cleanupFailures[0]
+                throw (New-ApplicationSdCleanupFailure $state $changed $cleanupFailures)
             }
         }
         if(-not $cancelled){$cancelled=Test-ApplicationSdCancellation $ApplicationSession}
@@ -520,7 +546,7 @@ function Complete-ApplicationSdSession {
         if($cleanupFailures.Count){
             if($primaryFailure){
                 $primaryFailure.Exception.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($cleanupFailures | ForEach-Object {$_.Exception.Message})
-            }else{throw $cleanupFailures[0]}
+            }else{throw (New-ApplicationSdCleanupFailure $state $changed $cleanupFailures)}
         }
     }
 }

@@ -363,17 +363,18 @@ function Get-OnionConfigStringSpan([string]$Raw,[ValidateSet('launch','extlist')
     $stack=New-Object 'Collections.Generic.List[object]'
     $position=0;if($Raw.Length -gt 0 -and $Raw[0] -eq [char]0xFEFF){$position=1}
     $rootSeen=$false;$target=$null
-    while($true) {
-        $match=$token.Match($Raw,$position)
+    # Passing the whole document to Match per token can take quadratic
+    # time on PowerShell 7. NextMatch keeps the \G anchor between tokens.
+    # Only a successful end token may finish the walk.
+    for($match=$token.Match($Raw,$position); ; $match=$match.NextMatch()) {
         if(-not $match.Success){throw 'SD config contains malformed JSON.'}
         if($match.Groups['End'].Success){break}
-        $position=$match.Index+$match.Length
         $punctuation=$match.Groups['Punctuation'].Value
         $string=$match.Groups['String']
         if($stack.Count -eq 0) {
             if($rootSeen -or $punctuation -cne '{'){throw 'SD config must contain one JSON object.'}
             $rootSeen=$true
-            $stack.Add(@{Kind='Object';State='KeyOrEnd';Key=$null;Keys=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))})
+            $stack.Add(@{Kind='Object';State='KeyOrEnd';Key=$null;Keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)})
             continue
         }
         $frame=$stack[$stack.Count-1]
@@ -410,7 +411,7 @@ function Get-OnionConfigStringSpan([string]$Raw,[ValidateSet('launch','extlist')
         if($string.Success -or $match.Groups['Number'].Success -or $match.Groups['Literal'].Success){continue}
         if($punctuation -cnotin '{','['){throw 'SD config contains an invalid JSON value.'}
         if($stack.Count -ge 64){throw 'SD config exceeds the supported JSON nesting depth.'}
-        if($punctuation -ceq '{'){$stack.Add(@{Kind='Object';State='KeyOrEnd';Key=$null;Keys=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))})}
+        if($punctuation -ceq '{'){$stack.Add(@{Kind='Object';State='KeyOrEnd';Key=$null;Keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)})}
         else {$stack.Add(@{Kind='Array';State='ValueOrEnd'})}
     }
     if(-not $rootSeen -or $stack.Count -ne 0 -or $null -eq $target){throw "SD config does not contain one unambiguous top-level $description."}

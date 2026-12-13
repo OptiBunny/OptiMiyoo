@@ -508,6 +508,7 @@ function Invoke-ApplicationHost {
             $approvedSelection=$nextBatchSelection;$nextBatchSelection=$null
             $menuOnly=($menu -and $Entry -ne 'SD' -and -not $approvedSelection)
             $preparationCancellation=$null
+            $showSdFailure=$false
             $progressDisplay=$false;$previousEffect=$script:DisplayEffect;$cancelled=$false;$sdPlan=$null
             try {
                 if ($Entry -eq 'SD') {
@@ -645,7 +646,11 @@ function Invoke-ApplicationHost {
                     }
                     $script:DisplayEffect=$displayEffect
                     Initialize-Display;$progressDisplay=$true
+                    # A fatal write or restore can leave recovery advice instead
+                    # of a result object. Keep it readable before the launcher exits.
+                    $showSdFailure=$menu -and $interactiveScreen -and -not $originalArguments.NoPause
                     $sdResult=Complete-ApplicationSdSession -Session $sd -Progress $sdProgress -ApplicationSession $session
+                    $showSdFailure=$false
                     # Keep completed SD results through relay shutdown too. Back
                     # can arrive after the final save but before the menu resumes.
                     if (-not $sdResult.Cancelled -or $sdResult.Changed -or $sdResult.Failed -or
@@ -666,7 +671,7 @@ function Invoke-ApplicationHost {
                     $cancelled=$true;$exitCode=137
                 } else {
                     $failureMessage='OptiMiyoo could not complete safely: '+(ConvertTo-SafeExternalLine $failure.Exception.Message)
-                    if ($consoleScreen) {$deferredFailures.Add($failureMessage)}
+                    if ($consoleScreen -or $showSdFailure) {$deferredFailures.Add($failureMessage)}
                     else {Write-Host $failureMessage -ForegroundColor Red}
                     $exitCode=1
                 }
@@ -800,7 +805,18 @@ function Invoke-ApplicationHost {
     } finally {
         # Stop the relay before restoring the caller's primary screen, even if
         # a broker cleanup or a later result prompt failed during unwinding.
-        try {if ($session) {$session.Dispose()}}
+        try {
+            if ($session) {$session.Dispose()}
+            if ($deferredFailures.Count -and $showSdFailure) {
+                try {
+                    $null=Read-ApplicationResult -Lines $deferredFailures.ToArray() -Title 'SD setup failed' -Destination Exit `
+                        -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                } catch {
+                    # A broken display must not replace the error. The primary
+                    # screen below still receives the full escaped message.
+                }
+            }
+        }
         finally {
             try {if ($consoleScreen) {$consoleScreen.Dispose()}}
             finally {

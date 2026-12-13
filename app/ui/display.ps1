@@ -1188,8 +1188,26 @@ function Get-MenuRows([string[]]$Lines,[int]$Width,[ref]$DefaultRows,[bool[]]$So
         if (-not $LiteralRows) {$line=$line.TrimStart()}
         $isDefault=($line -match '^(?:\d+|[A-Z])\..*\(default\)')
         if ($null -ne $SourceDefaults -and $sourceIndex -lt $SourceDefaults.Count) {$isDefault=$SourceDefaults[$sourceIndex]}
-        # Measure each bounded prefix once instead of rescanning the whole remainder.
+        # Literal ASCII rows can be sliced directly without copying the unused
+        # tail. Unicode rows can skip measurement only if the entire row fits,
+        # even allowing two cells for every non-ASCII UTF-16 code unit.
+        $direct=$false
+        if ($LiteralRows -and $Width -gt 0) {
+            $direct=$line -cnotmatch '[^\x00-\x7F]'
+            if (-not $direct -and $line.Length -le $Width) {
+                $direct=($line.Length+[regex]::Matches($line,'[^\x00-\x7F]').Count -le $Width)
+            }
+        }
+        $offset=0
         while ($rows.Count -lt $MaximumRows) {
+            if ($direct) {
+                $count=[Math]::Min($Width,$line.Length-$offset)
+                $rows.Add($line.Substring($offset,$count))
+                $defaults.Add($isDefault)
+                $offset+=$count
+                if ($offset -ge $line.Length) {break}
+                continue
+            }
             $prefix=Get-TextPrefix $line $Width
             if ($prefix.Length -eq $line.Length) {
                 $rows.Add($line)

@@ -155,15 +155,18 @@ function Invoke-NibConversion([string]$InputPath, [string]$OutputPath, [int]$Ind
 }
 
 function Assert-PlainOutputParents([string]$Path, [string]$Root) {
-    if (Get-Command Get-ApplicationValidationRoot -ErrorAction SilentlyContinue) {$Root=Get-ApplicationValidationRoot $Path $Root}
+    if ($ExecutionContext.InvokeCommand.GetCommand('Get-ApplicationValidationRoot',[Management.Automation.CommandTypes]::All)) {
+        $Root=Get-ApplicationValidationRoot $Path $Root
+    }
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
     $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
     while ($parent -and $parent.Length -ge $rootFull.Length) {
-        if (Test-Path -LiteralPath $parent) {
-            $item = Get-Item -LiteralPath $parent -Force
-            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Output parent is a link or not a directory: $parent"
-            }
+        # Recheck each parent on every walk. Allow plain directories and missing parents.
+        $attributes = $null
+        try { $attributes = [IO.File]::GetAttributes($parent) }
+        catch [IO.FileNotFoundException] {} catch [IO.DirectoryNotFoundException] {}
+        if ($null -ne $attributes -and (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "Output parent is a link or not a directory: $parent"
         }
         if ($parent.Equals($rootFull, [StringComparison]::OrdinalIgnoreCase)) { break }
         $parent = [IO.Path]::GetDirectoryName($parent)

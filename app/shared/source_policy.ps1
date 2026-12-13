@@ -1450,14 +1450,18 @@ function Invoke-SourcePolicyCleanup($Plan,[scriptblock]$Report,[scriptblock]$Pro
 }
 
 function Get-SourcePolicySummary($Plan,[string]$Id='') {
-    if ($Id) {$files=@($Plan.Jobs[$Id].Paths | ForEach-Object {$Plan.Files[$_]})}
-    else {$files=@($Plan.Files.Values)}
+    # Count the existing collection directly. A shared file appears in each
+    # owning job, but only once in the batch.
+    if ($Id) {$entries=$Plan.Jobs[$Id].Paths}
+    else {$entries=$Plan.Files.Values}
     $removed=0; $failed=0
-    foreach ($file in $files) {
+    foreach ($entry in $entries) {
+        $file=$entry
+        if ($Id) {$file=$Plan.Files[$entry]}
         if ($file.State -eq 'Removed') {$removed++}
         elseif ($file.State -eq 'Failed') {$failed++}
     }
-    $kept=$files.Count-$removed
+    $kept=$entries.Count-$removed
     $label='Kept in SRC'
     if ($removed -gt 0) {
         $label='Removed from SRC'

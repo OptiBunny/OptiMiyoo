@@ -319,10 +319,11 @@ To stop setup after choosing **Apply**, press **B / Esc** to return to the SD
 path or **Q** / **Ctrl+C** to exit. An update already being saved may finish
 first. Completed changes and backups remain on the card.
 
-If setup saved changes or backups, review the results before continuing.
-Use **> / <** to find the backup paths. Press **Enter** to continue to the
-destination shown at the bottom of the screen. If you asked to quit or a
-save failed, this closes the app. Check the current settings before retrying.
+If you stop setup after a change, backup or failed save, review the results.
+Use **> / <** to find the backup paths. The bottom of the screen shows where
+**Enter** takes you. After **B / Esc**, you can return to the SD path if no
+save failed. If you asked to quit or a save failed during the interrupted run,
+**Enter** closes the app. Check the current settings before retrying.
 
 If the menu shows **SD setup failed**, use **> / <** to read the full error
 and note the backup paths before closing the app. A failed backup can leave

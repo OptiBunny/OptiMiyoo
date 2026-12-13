@@ -42,7 +42,7 @@ function Initialize-Display {
     $script:UiPendingEvents=[System.Collections.Generic.List[string]]::new()
     $script:UiEventRows=[System.Collections.Generic.List[string]]::new()
     $script:UiBannerRows=0; $script:UiPinned=$false
-    $script:UiGame='Awaiting game files'; $script:UiSystem='LOCAL'
+    $script:UiGame='Awaiting game files'; $script:UiSystem='LOCAL'; $script:UiSetOutcome=''
     $script:UiStage='Ready'; $script:UiDetail='Source files remain in SRC.'
     $script:UiPercent=-1; $script:UiMood='idle'
     $script:UiPreparing=$false; $script:UiPreparationCompleted=0; $script:UiPreparationTotal=-1
@@ -1826,6 +1826,32 @@ function Complete-PreparationProgress {
     }
 }
 
+# A result can trigger a redraw before the worker releases its files and
+# advances Processed. Keep the current set number until cleanup finishes.
+function Set-GameOutcomeDisplay([ValidateSet('Ready','Skipped','Failed')][string]$Outcome,[string]$Detail,[switch]$Playlist) {
+    $script:UiSetOutcome=$Outcome
+    $script:UiDetail=$Detail
+    $script:UiPercent=0
+    switch ($Outcome) {
+        'Ready' {
+            $script:UiMood='happy'; $script:UiPercent=100
+            $script:UiStage='Game prepared'; $script:UiSay='Game prepared for final verification.'
+            if ($Playlist) {
+                $script:UiStage='Playlist prepared'
+                $script:UiSay='Playlist and game files prepared for final verification.'
+            }
+        }
+        'Skipped' {
+            $script:UiMood='wait'; $script:UiStage='Game skipped'
+            $script:UiSay='Original files kept.'
+        }
+        'Failed' {
+            $script:UiMood='oops'; $script:UiStage='Preparation failed'
+            $script:UiSay='Processing failed. Source files are preserved.'
+        }
+    }
+}
+
 function Draw-DisplayPanel([switch]$Force) {
     if (-not $script:UiVT) {return}
     if (Update-DisplaySize) {$Force=$true}
@@ -1841,16 +1867,19 @@ function Draw-DisplayPanel([switch]$Force) {
     $expanded=(-not $compact -and $script:UiHeight -ge 35)
     $mio=@(Get-DisplayMioFrame $script:UiMood $script:UiPoseOverride)
     $count=[Math]::Min($script:Total,$script:Processed+1)
+    $completed=$script:Processed
+    if ($script:UiSetOutcome) {$completed=$count}
     $elapsed=0.0; $clock='00:00:00'
     if ($script:Clock) {$elapsed=$script:Clock.Elapsed.TotalSeconds; $clock=Format-Duration $elapsed}
     $pct='working'; if ($script:UiPercent -ge 0) {$pct=('{0,3:N0}%' -f (Get-ProgressDisplayPercent $script:UiPercent))}
+    if ($script:UiSetOutcome -in 'Skipped','Failed') {$pct='  --'}
     $barPrefix=''; if ($script:UiDemo -or $expanded) {$barPrefix='Stage '}
     $barWidth=$left-13-$barPrefix.Length
     $barTick=$script:UiTick
     if ($script:UiDemo) {$barTick=$script:UiDemoProgressTick}
     $bar=$barPrefix+(Get-ProgressBar $script:UiPercent $barWidth $barTick)+' '+$pct
-    $queuePercent=[Math]::Max(0.0,[Math]::Min(100.0,100.0*$script:Processed/[Math]::Max(1,$script:Total)))
-    $queue=('Queue {0}/{1} complete' -f $script:Processed,$script:Total)
+    $queuePercent=[Math]::Max(0.0,[Math]::Min(100.0,100.0*$completed/[Math]::Max(1,$script:Total)))
+    $queue=('Queue {0}/{1} complete' -f $completed,$script:Total)
     # Overall work uses completed sets, independently of the current stage.
     # Reuse the spare body row so the panel keeps its existing minimum size.
     $showQueueBar=(-not $script:UiPreparing -and $script:Total -gt 0)
@@ -1865,13 +1894,13 @@ function Draw-DisplayPanel([switch]$Force) {
     if ($script:Total -eq 0 -and $script:UiStage -ne 'Preparation finished') {$queue='Queue: scanning source files'; $setLine=$script:UiGame}
     if ($script:UiStage -eq 'Preparation finished') {$setLine=$script:UiGame}
     $eta='ETA: pending first completed set'
-    if ($script:UiStage -eq 'Preparation finished' -or ($script:Total -gt 0 -and $script:Processed -ge $script:Total)) {
+    if ($script:UiStage -eq 'Preparation finished' -or ($script:Total -gt 0 -and $completed -ge $script:Total)) {
         $eta=''
         if ($script:Ok -gt 0) {$eta='Final verification pending'}
     }
-    elseif ($script:Processed -ge 1 -and $script:Clock -and $script:Total -gt $script:Processed) {
+    elseif ($completed -ge 1 -and $script:Clock -and $script:Total -gt $completed) {
         $processingSeconds=[Math]::Max(0.0,$elapsed-$script:UiProcessingStartSeconds)
-        $eta='ETA ~'+(Format-Duration ($processingSeconds/$script:Processed*($script:Total-$script:Processed)))+' (by completed sets)'
+        $eta='ETA ~'+(Format-Duration ($processingSeconds/$completed*($script:Total-$completed)))+' (by completed sets)'
     }
     if ($script:UiPreparing) {
         $setLine='PREPARING INPUT BATCH'

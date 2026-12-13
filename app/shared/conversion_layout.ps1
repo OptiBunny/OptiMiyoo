@@ -697,7 +697,15 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
         $temp=$null;$tempOwned=$false;$tempIdentity='';$tempLease=$null;$commit=$null;$outputLocks=New-Object 'Collections.Generic.List[IDisposable]';$leases=New-Object 'System.Collections.Generic.List[IDisposable]';$hashes=@{}
         try {
             Write-Event 'GAME' ('{0}/{1} | {2}' -f ($script:Processed+1),$script:Total,$group.Source)
-            if ($group.Error) {if ($group.Error -eq 'No supported disk images in this input.') {$script:Skipped++;Write-Notice 'SKIP' $group.Error;continue};throw $group.Error}
+            if ($group.Error) {
+                if ($group.Error -eq 'No supported disk images in this input.') {
+                    $script:Skipped++
+                    Set-GameOutcomeDisplay Skipped $group.Error
+                    Write-Notice 'SKIP' $group.Error
+                    continue
+                }
+                throw $group.Error
+            }
             $conflicts=@($group.Plan.DataWrites | Where-Object {Test-Path -LiteralPath $_.Destination});$overwrite=$false
             if ($conflicts.Count) {
                 $choice=$policy
@@ -708,7 +716,12 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
                     elseif ($choice -eq 'SkipAll') {$policy='Skip';$choice='Skip'}
                     elseif ($choice -notin 'Overwrite','Skip') {$choice='Ask'}
                 }
-                if ($choice -eq 'Skip') {$script:Skipped++;Write-Notice 'SKIP' ($group.Source+' - existing output kept.');continue}
+                if ($choice -eq 'Skip') {
+                    $script:Skipped++
+                    Set-GameOutcomeDisplay Skipped 'Existing output kept.'
+                    Write-Notice 'SKIP' ($group.Source+' - existing output kept.')
+                    continue
+                }
                 $overwrite=$true
             }
             Assert-ConversionGroupOwnership $group $destinationRoot $descriptorCache
@@ -746,14 +759,21 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
             $commit=Save-ConversionGroup $group $convertedDir $destinationRoot $overwrite $descriptorCache -OutputLocks $outputLocks
             Complete-SourcePolicyJob $sourcePlan $group.SourceKey $hashes $commit.Outputs
             Complete-ApplicationCurrentJob
-            $script:Ok++;Write-Notice 'READY' ($group.Source+' | prepared for final checks: '+$group.Plan.RelativeData)
-        } catch {$script:Failed++;Write-Notice 'FAILED' ($group.Source+' | '+$_.Exception.Message);Write-Log ($_ | Out-String)}
+            $script:Ok++
+            Set-GameOutcomeDisplay Ready $group.Plan.RelativeData
+            Write-Notice 'READY' ($group.Source+' | prepared for final checks: '+$group.Plan.RelativeData)
+        } catch {
+            $script:Failed++
+            Set-GameOutcomeDisplay Failed $group.Source
+            Write-Notice 'FAILED' ($group.Source+' | '+$_.Exception.Message)
+            Write-Log ($_ | Out-String)
+        }
         finally {
             foreach ($lease in $leases) {$lease.Dispose()}
             foreach ($lock in $outputLocks) {$lock.Dispose()}
             if ($tempLease) {$tempLease.Dispose()}
             if ($tempOwned -and $tempIdentity) {Remove-ConversionScratchDirectory $temp (Get-OptiScratchRoot) $tempIdentity}
-            $script:Processed++
+            $script:Processed++; $script:UiSetOutcome=''
         }
     }
     Invoke-SourcePolicyCleanup $sourcePlan {param($kind,$message) Write-Notice $kind $message}

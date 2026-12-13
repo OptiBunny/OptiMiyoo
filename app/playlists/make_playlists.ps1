@@ -2428,7 +2428,10 @@ try {
             $result.DiskImages=$diskNames.Count
             if ($diskNames.Count -eq 0) {
                 $script:Skipped++; $result.Result='Skipped'; $result.Playlist=''; $result.Detail='No supported media images for the selected system. Check the file formats and system choice.'
-                Write-Event 'SKIP' ($job.System+'/'+$job.Source+' - no supported media images.'); continue
+                Set-GameOutcomeDisplay Skipped 'No supported media images for this system.'
+                Write-Event 'SKIP' ($job.System+'/'+$job.Source+' - no supported media images.')
+                Draw-DisplayPanel
+                continue
             }
             $isMulti=$diskNames.Count -gt 1
             if ($isMulti) {
@@ -2458,7 +2461,10 @@ try {
                 $overwrite=Confirm-Overwrite
                 if (-not $overwrite) {
                     $result.Result='Skipped'; $result.Detail='Overwrite declined; existing output and originals kept.'; $script:Skipped++
-                    Write-Event 'SKIP' ($job.System+'/'+$job.Source+' - existing output and original kept.'); continue
+                    Set-GameOutcomeDisplay Skipped 'Existing output kept.'
+                    Write-Event 'SKIP' ($job.System+'/'+$job.Source+' - existing output and original kept.')
+                    Draw-DisplayPanel
+                    continue
                 }
             }
             $expectedNames=@($contentNames)
@@ -2546,21 +2552,21 @@ try {
             Complete-SourcePolicyJob $sourcePlan $job.SourceId $sourceHashes $items
             Complete-ApplicationCurrentJob
             $result.Result='Written'; if ($commit.Replaced) {$result.Result='Overwritten'}
-            $script:Ok++; $script:UiMood='happy'; $script:UiPercent=100
+            $script:Ok++
+            Set-GameOutcomeDisplay Ready $relativeData -Playlist:$plan.HasPlaylist
             if ($plan.HasPlaylist) {
                 $result.Detail='Playlist and hidden media prepared for final verification.'
-                $script:UiSay='Playlist and game files prepared for final verification.'; $script:UiStage='Playlist prepared'
                 Write-Event 'READY' ('{0}/{1}{2} - {3} image(s)' -f $job.System,$job.Stem,$profile.Playlist,$diskNames.Count)
             } else {
                 $result.Detail='Single-media game prepared for final verification; no playlist.'
-                $script:UiSay='Game prepared for final verification. No playlist needed.'; $script:UiStage='Game prepared'
+                $script:UiSay='Game prepared for final verification. No playlist needed.'
                 Write-Event 'READY' ($job.System+'/'+$relativeData+' - single-media game; no playlist')
             }
             Draw-DisplayPanel -Force
             Write-Event 'MEDIA' $relativeData
         } catch {
             $script:Failed++; $result.Result='Failed'; $result.Detail=$_.Exception.Message
-            $script:UiMood='oops'; $script:UiSay='Processing failed. Source files are preserved.'
+            Set-GameOutcomeDisplay Failed ($job.System+'/'+$job.Source)
             Write-Event 'FAILED' ('{0}/{1} - {2}' -f $job.System,$job.Source,$result.Detail)
         } finally {
             foreach($lock in $publicationLocks){$lock.Dispose()}
@@ -2579,7 +2585,7 @@ try {
             }
             foreach ($directoryLock in $outputDirectoryLocks) {$directoryLock.Dispose()}
             Write-Log ('{0}: {1}/{2} | {3}' -f $result.Result,$job.System,$job.Source,$result.Detail)
-            $results.Add($result); $script:Processed++
+            $results.Add($result); $script:Processed++; $script:UiSetOutcome=''
         }
     }
     if ($SourcePolicy -eq 'Remove') {Write-Event 'CLEANUP' 'Rechecking installed outputs and original hashes before removal.'}

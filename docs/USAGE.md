@@ -208,6 +208,10 @@ through the complete details and report paths. Filename spaces are retained
 when result lines wrap. The final results replace the
 preparation progress screen, including when no files were published.
 
+If a ZIP and a loose disk set share a name, look for **ZIP input** or
+**Loose media** in the result details, log, or CSV **Detail** column.
+For example, `Game.zip` and `Game.zip.adf` can both appear as `Game.zip`.
+
 If the results say **Could not restore previous output from**, keep the backup
 at the path in the warning. Check the report for the affected output and copy
 the retained files to a separate recovery folder before trying again.

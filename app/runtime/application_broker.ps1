@@ -1228,7 +1228,14 @@ function Complete-ApplicationBrokerBatch {
                 if($file.State -notin 'Removed','Failed'){$file.State='Kept';$file.Reason='Application cancelled; remaining originals kept.'}
             }
         }
+        # A loose set can have the same title as an archive (Game.zip.adf and
+        # Game.zip). Keep the original label and distinguish the two in Detail.
+        $seenLabels=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $sharedLabels=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach($job in $batch.Jobs.Values){
+            if($job.SourceJob -and -not $seenLabels.Add($job.SourceJob.Source)){
+                [void]$sharedLabels.Add($job.SourceJob.Source)
+            }
             if(-not $processedIds.Contains($job.JobId)){
                 $detail='The worker did not complete this input; original kept.'
                 $uncompletedResult='Failed'
@@ -1244,7 +1251,13 @@ function Complete-ApplicationBrokerBatch {
             $retained=$retainedStaging[$result.JobId]
             if($retained -and $retained.Count){$result.Detail+=' WARNING: Publication staging cleanup was incomplete; review retained paths: '+($retained -join ' | ')+'.'}
             $job=$batch.Jobs[$result.JobId];$playlist='';$destination='';$diskImages=0;$sourceName=$job.SourceKey
-            if($batch.Operation -in 'Playlist','C64','ZX'){$sourceName=$job.SourceJob.Source}
+            if($batch.Operation -in 'Playlist','C64','ZX'){
+                $sourceName=$job.SourceJob.Source
+                if($sharedLabels.Contains($sourceName)){
+                    if($job.SourceKey.StartsWith('zip:',[StringComparison]::Ordinal)){$result.Detail='ZIP input. '+$result.Detail}
+                    elseif($job.SourceKey.StartsWith('files:',[StringComparison]::Ordinal)){$result.Detail='Loose media. '+$result.Detail}
+                }
+            }
             if($job.Plan){
                 if($batch.Operation -eq 'Playlist'){
                     $diskImages=@($job.Plan.DiskNames).Count;$destination=$job.Plan.RelativeData

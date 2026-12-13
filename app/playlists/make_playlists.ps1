@@ -1632,7 +1632,7 @@ function Close-PlaylistReferenceDescriptor($Descriptor) {
 }
 
 function New-PlaylistReferenceTargets([object[]]$Targets) {
-    $result=[pscustomobject]@{Exact=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Folders=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))}
+    $result=[pscustomobject]@{Exact=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase));Folders=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))}
     foreach($target in $Targets){[void]$result.Exact.Add($target.Destination);if($target.Folder){[void]$result.Folders.Add($target.Destination)}}
     return $result
 }
@@ -1659,7 +1659,7 @@ function Get-PlaylistCueDependencies([string]$Path,[string]$Root) {
 function Get-PlaylistIndexedCue($Index,[string]$Path,[int]$PendingDescriptors=0) {
     if(-not $Index.Cues.ContainsKey($Path)){
         Assert-PlaylistReferenceCapacity $Index (1+$PendingDescriptors)
-        $cue=[pscustomobject]@{Descriptor=$null;Tracks=@();Users=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))}
+        $cue=[pscustomobject]@{Descriptor=$null;Tracks=@();Users=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))}
         $registered=$false
         try{
             if(Test-Path -LiteralPath $Path -PathType Leaf){
@@ -1688,7 +1688,7 @@ function Remove-StandaloneCueReference($Index,[string]$Path) {
 }
 
 function Add-StandaloneCueReference($Index,[string]$Path) {
-    $entry=[pscustomobject]@{ReferenceCount=0;ReferenceCharacters=0;Exact=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Folders=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Guarded=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))}
+    $entry=[pscustomobject]@{ReferenceCount=0;ReferenceCharacters=0;Exact=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase));Folders=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase));Guarded=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))}
     try{
         $cue=Get-PlaylistIndexedCue $Index $Path
         Add-PlaylistReferenceKey $Index $entry Guarded $Path
@@ -1699,7 +1699,7 @@ function Add-StandaloneCueReference($Index,[string]$Path) {
         }
         foreach($kind in 'Exact','Folders','Guarded'){
             foreach($key in $entry.$kind){
-                if(-not $Index.$kind.ContainsKey($key)){$Index.$kind[$key]=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)}
+                if(-not $Index.$kind.ContainsKey($key)){$Index.$kind[$key]=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
                 [void]$Index.$kind[$key].Add($Path)
             }
         }
@@ -1782,7 +1782,7 @@ function Close-PlaylistReferenceIndex($Index) {
 }
 
 function Add-PlaylistReferenceEntry($Index,[string]$Path) {
-    $entry=[pscustomobject]@{Descriptor=$null;ReferenceCount=0;ReferenceCharacters=0;Exact=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Folders=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Guarded=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase));Cues=(New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))}
+    $entry=[pscustomobject]@{Descriptor=$null;ReferenceCount=0;ReferenceCharacters=0;Exact=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase));Folders=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase));Guarded=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase));Cues=([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))}
     $registered=$false
     try {
         Assert-PlaylistReferenceCapacity $Index 1
@@ -1819,7 +1819,7 @@ function Add-PlaylistReferenceEntry($Index,[string]$Path) {
         }
         foreach($kind in 'Exact','Folders','Guarded'){
             foreach($key in $entry.$kind){
-                if(-not $Index.$kind.ContainsKey($key)){$Index.$kind[$key]=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)}
+                if(-not $Index.$kind.ContainsKey($key)){$Index.$kind[$key]=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
                 [void]$Index.$kind[$key].Add($Path)
             }
         }
@@ -1840,15 +1840,15 @@ function Add-PlaylistReferenceEntry($Index,[string]$Path) {
 
 function Update-PlaylistReferenceIndex($Index,[string]$OwnPlaylist,$ReplacedTargets=$null,$PrivateTargets=$null) {
     if($Index.Closed){throw 'Playlist reference index is closed.'}
-    $playlists=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $cueFiles=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $links=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $pending=New-Object 'Collections.Generic.Stack[string]';$pending.Push($Index.Root);$count=0
+    $playlists=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $cueFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $links=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pending=[Collections.Generic.Stack[string]]::new();$pending.Push($Index.Root);$count=0
     # Directory metadata or a watcher cannot prove that no new foreign playlist
     # appeared. Keep this fresh traversal, including links and hidden folders.
     while($pending.Count){
-        $directory=$pending.Pop();Assert-PlainOutputParents (Join-Path $directory '_') $Index.Root
-        foreach($file in (New-Object IO.DirectoryInfo($directory)).GetFileSystemInfos()){
+        $directory=$pending.Pop();Assert-PlainOutputParents ([IO.Path]::Combine($directory,'_')) $Index.Root
+        foreach($file in [IO.DirectoryInfo]::new($directory).GetFileSystemInfos()){
             if(++$count -gt 100000){throw 'Output ownership inspection exceeds its entry limit.'}
             # Exact includes private files and folders. Prune a private folder
             # before pushing it, so its children are never in this traversal.

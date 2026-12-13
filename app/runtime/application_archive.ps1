@@ -307,7 +307,7 @@ try {
         try {$hash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')}finally{$sha.Dispose()}
         $rows.Add([pscustomobject]@{Name=$archive.Entries[$EntryIndex].FullName;Length=[long]$bytes.Length;Hash=$hash})
     } else {
-        foreach($name in @($result.Keys | Sort-Object)){$rows.Add([pscustomobject]@{Name=[string]$name;Length=[long]$result[$name].Length;Hash=[string]$result[$name].Hash})}
+        foreach($name in @($result.get_Keys() | Sort-Object)){$rows.Add([pscustomobject]@{Name=[string]$name;Length=[long]$result[$name].Length;Hash=[string]$result[$name].Hash})}
     }
     return [pscustomobject]@{InputHash=$inputHash;Rows=$rows.ToArray();Bytes=$bytes}
 }finally{$archive.Dispose()}

@@ -362,7 +362,7 @@ function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[stri
         }
     }
     $checkedParents=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in $seen.Keys) {
+    foreach ($name in $seen.get_Keys()) {
         $separator=$name.LastIndexOf([char]'/')
         if ($separator -lt 0 -or -not $checkedParents.Add($name.Substring(0,$separator))) {continue}
         $parts=$name.Split('/')
@@ -466,8 +466,8 @@ function Assert-FolderManifest([string]$Directory,[hashtable]$Manifest) {
             if(-not $full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or -not $actualNames.Add($full.Substring($prefix.Length).Replace('\','/'))){throw 'Output folder file names do not match source.'}
         }
     }
-    if ($actualNames.Count -ne $Manifest.Count) { throw 'Output folder file count does not match source.' }
-    foreach ($name in $Manifest.Keys) {
+    if ($actualNames.Count -ne $Manifest.get_Count()) { throw 'Output folder file count does not match source.' }
+    foreach ($name in $Manifest.get_Keys()) {
         if(-not $actualNames.Contains($name.Replace('\','/'))){throw 'Output folder file names do not match source.'}
         $path=Join-Path $Directory $name.Replace('/',[IO.Path]::DirectorySeparatorChar)
         $item=Get-Item -LiteralPath $path -Force
@@ -694,7 +694,8 @@ function Get-Jobs([string]$SourceRoot, $Profile,[scriptblock]$CancellationCheck=
         if ($identity.Error) {$group.Error=$identity.Error}
         $grouped++; Show-PreparationProgress 'Grouping loose media' $file.Name $grouped $looseFiles.Count 'files'
     }
-    $orderedGroups=@($groups.Values | Sort-Object Stem); $ordered=0
+    # A title named Values is a normal group, not the group collection.
+    $orderedGroups=@($groups.get_Values() | Sort-Object Stem); $ordered=0
     Show-PreparationProgress 'Ordering game files' 'Checking file labels and playback order.' 0 $orderedGroups.Count 'sets'
     foreach ($group in $orderedGroups) {
         if($CancellationCheck -and $ordered % 128 -eq 0){& $CancellationCheck}
@@ -2076,7 +2077,7 @@ function New-PlaylistZip([string]$Directory,[string]$Destination,[hashtable]$Man
     try {
         $stream=[IO.File]::Open($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         $archive=New-Object IO.Compression.ZipArchive($stream,[IO.Compression.ZipArchiveMode]::Create,$true)
-        foreach ($name in @($Manifest.Keys | Sort-Object)) {
+        foreach ($name in @($Manifest.get_Keys() | Sort-Object)) {
             Assert-RelativeName $name
             $source=$null;$output=$null
             try {
@@ -2091,8 +2092,8 @@ function New-PlaylistZip([string]$Directory,[string]$Destination,[hashtable]$Man
     $archive=Open-ArchiveWithBudget -Path $Destination -Profile Media
     try {
         $actual=Read-ZipContents $archive '' $Destination
-        if($actual.Count -ne $Manifest.Count){throw 'Created ZIP file count differs from the source.'}
-        foreach($name in $Manifest.Keys){if(-not $actual.ContainsKey($name) -or $actual[$name].Length -ne $Manifest[$name].Length -or $actual[$name].Hash -cne $Manifest[$name].Hash){throw ('Created ZIP content mismatch: '+$name)}}
+        if($actual.get_Count() -ne $Manifest.get_Count()){throw 'Created ZIP file count differs from the source.'}
+        foreach($name in $Manifest.get_Keys()){if(-not $actual.ContainsKey($name) -or $actual[$name].Length -ne $Manifest[$name].Length -or $actual[$name].Hash -cne $Manifest[$name].Hash){throw ('Created ZIP content mismatch: '+$name)}}
     } finally {$archive.Dispose()}
     return (Get-VerifiedHash -LiteralPath $Destination).Hash
 }

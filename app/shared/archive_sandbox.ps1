@@ -346,7 +346,7 @@ function Invoke-ArchiveSandbox {
         $payloadHashAction=[Action[long,long]]$payloadHashCallback
         $manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$readBytes=$null
         foreach($index in $rows.Keys) {
-            if($CancellationCheck -and $manifest.Count % 128 -eq 0){$null=& $CancellationCheck}
+            if($CancellationCheck -and $manifest.get_Count() % 128 -eq 0){$null=& $CancellationCheck}
             $entry=$Archive.Entries[$index];$row=$rows[$index]
             if($Operation -ne 'Hash' -or $inspection.Contains($index)) {
                 $payload=Join-Path $job.WorkPath ('payload-{0:D5}.bin' -f $index)

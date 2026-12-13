@@ -294,7 +294,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             # Extension changes can turn a file into another member's parent.
             # Check the complete name set so input order and container layout
             # cannot hide a conflict; only walk each member's own ancestors.
-            foreach ($name in $names.Keys) {
+            foreach ($name in $names.get_Keys()) {
                 $parent=([string][IO.Path]::GetDirectoryName($name)).Replace('\','/')
                 while ($parent) {
                     if ($names.ContainsKey($parent)) {$group.Error='A converted output file overlaps another output member directory.';break}
@@ -589,8 +589,8 @@ function New-ConversionArchive([string]$Directory,[string]$Destination) {
     $archive=Open-ArchiveWithBudget -Path $Destination -Profile Floppy
     try {
         $actual=Invoke-ArchiveSandbox -ZipPath $Destination -Archive $archive -Profile Floppy -Operation Hash
-        if ($actual.Count -ne $expected.Count) {throw 'Converted ZIP member count changed.'}
-        foreach ($name in $expected.Keys) {if (-not $actual.ContainsKey($name) -or $actual[$name].Hash -ne $expected[$name].Hash -or $actual[$name].Length -ne $expected[$name].Length) {throw 'Converted ZIP failed content verification.'}}
+        if ($actual.get_Count() -ne $expected.get_Count()) {throw 'Converted ZIP member count changed.'}
+        foreach ($name in $expected.get_Keys()) {if (-not $actual.ContainsKey($name) -or $actual[$name].Hash -ne $expected[$name].Hash -or $actual[$name].Length -ne $expected[$name].Length) {throw 'Converted ZIP failed content verification.'}}
     } finally {$archive.Dispose()}
 }
 

@@ -831,10 +831,10 @@ function Open-SourcePolicyOutputs {
             $item=Get-Item -LiteralPath $output.Destination -Force -ErrorAction Stop
             if ([bool]$item.PSIsContainer -ne [bool]$output.Folder -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Verified output was replaced or linked; original kept.'}
             if ($output.Folder) {
-                if ($null -eq $output.Manifest -or $output.Manifest.Count -eq 0) {throw 'Output manifest is missing; original kept.'}
+                if ($null -eq $output.Manifest -or $output.Manifest.get_Count() -eq 0) {throw 'Output manifest is missing; original kept.'}
                 $prefix=[IO.Path]::GetFullPath($output.Destination).TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
                 $seen=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
-                foreach ($name in $output.Manifest.Keys) {
+                foreach ($name in $output.Manifest.get_Keys()) {
                     if ([string]::IsNullOrWhiteSpace($name) -or [IO.Path]::IsPathRooted($name)) {throw 'Output manifest has an unsafe path; originals kept.'}
                     foreach ($part in ($name -split '[\\/]')) {
                         if ($part -in '', '.', '..' -or $part -match '[<>:"|?*\x00-\x1f]' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {throw 'Output manifest has an unsafe path; originals kept.'}
@@ -884,8 +884,8 @@ function Open-SourcePolicyOutputs {
                         }
                     }
                 }
-                if ($count -ne $output.Manifest.Count) {throw 'Output file count changed; original kept.'}
-                foreach($name in $output.Manifest.Keys){
+                if ($count -ne $output.Manifest.get_Count()) {throw 'Output file count changed; original kept.'}
+                foreach($name in $output.Manifest.get_Keys()){
                     if(-not $actualNames.Contains($name.Replace('\','/'))){throw 'Output file names changed; original kept.'}
                 }
             }

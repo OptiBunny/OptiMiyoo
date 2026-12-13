@@ -159,7 +159,7 @@ function Assert-ArchiveSandboxMemberNames($Archive,[switch]$RequireConsistentDir
         if($directory){$normalized=$normalized.Substring(0,$normalized.Length-1)}
         $parts=$normalized.Split('/')
         foreach($part in $parts) {
-            if([string]::IsNullOrEmpty($part) -or $part -in '.','..' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '[<>:"|?*\x00-\x1f]' -or $part -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)') {throw 'ZIP entry has an unsafe Windows path component.'}
+            if([string]::IsNullOrEmpty($part) -or $part -in '.','..' -or $part.EndsWith('.',[StringComparison]::Ordinal) -or $part.EndsWith(' ',[StringComparison]::Ordinal) -or $part -match '[<>:"|?*\x00-\x1f]' -or $part -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)') {throw 'ZIP entry has an unsafe Windows path component.'}
         }
         if(-not $seen.Add($normalized)){throw 'Unsafe or duplicate ZIP entry path.'}
         $directoryCount=$parts.Length-1;if($directory){$directoryCount=$parts.Length}

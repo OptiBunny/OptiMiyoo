@@ -265,7 +265,7 @@ namespace OptiMiyoo {
             RequireWindows(); ValidateAncestorIdentity(source); ValidateAncestorIdentity(destination);
             string full = Path.GetFullPath(source), target = Path.GetFullPath(destination);
             string parent = Path.GetDirectoryName(full), leaf = Path.GetFileName(target);
-            if (String.IsNullOrEmpty(leaf) || leaf.EndsWith(".") || leaf.EndsWith(" ") ||
+            if (String.IsNullOrEmpty(leaf) || leaf.EndsWith(".", StringComparison.Ordinal) || leaf.EndsWith(" ", StringComparison.Ordinal) ||
                 leaf.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
                 !String.Equals(parent, Path.GetDirectoryName(target), StringComparison.OrdinalIgnoreCase))
                 throw new IOException("A publication backup must be a literal sibling path.");
@@ -291,7 +291,7 @@ namespace OptiMiyoo {
                             throw new IOException("Publication alternate name is invalid.");
                         string name = Marshal.PtrToStringUni(IntPtr.Add(buffer, 4), length / 2);
                         if (!String.IsNullOrEmpty(name)) {
-                            if (name == "." || name == ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.EndsWith(".") || name.EndsWith(" "))
+                            if (name == "." || name == ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.EndsWith(".", StringComparison.Ordinal) || name.EndsWith(" ", StringComparison.Ordinal))
                                 throw new IOException("Publication alternate name is not a literal filename.");
                             // Do not normalize this path while the original exists:
                             // GetFullPath would expand away the alias being retained.
@@ -525,7 +525,7 @@ namespace OptiMiyoo {
             ValidateAncestorIdentity(path);
             string full = Path.GetFullPath(path); ValidateAncestorIdentity(full);
             string leaf = Path.GetFileName(full);
-            if (String.IsNullOrEmpty(leaf) || leaf.Length > 32766 || leaf.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || leaf.EndsWith(".") || leaf.EndsWith(" "))
+            if (String.IsNullOrEmpty(leaf) || leaf.Length > 32766 || leaf.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || leaf.EndsWith(".", StringComparison.Ordinal) || leaf.EndsWith(" ", StringComparison.Ordinal))
                 throw new IOException("Invalid private publication directory name.");
             // FILE_CREATE returns the exact new directory and its handle together.
             // A competing creator is refused; no pathname reopen can claim a
@@ -837,7 +837,7 @@ function Open-SourcePolicyOutputs {
                 foreach ($name in $output.Manifest.get_Keys()) {
                     if ([string]::IsNullOrWhiteSpace($name) -or [IO.Path]::IsPathRooted($name)) {throw 'Output manifest has an unsafe path; originals kept.'}
                     foreach ($part in ($name -split '[\\/]')) {
-                        if ($part -in '', '.', '..' -or $part -match '[<>:"|?*\x00-\x1f]' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {throw 'Output manifest has an unsafe path; originals kept.'}
+                        if ($part -in '', '.', '..' -or $part -match '[<>:"|?*\x00-\x1f]' -or $part.EndsWith('.',[StringComparison]::Ordinal) -or $part.EndsWith(' ',[StringComparison]::Ordinal) -or $part -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {throw 'Output manifest has an unsafe path; originals kept.'}
                     }
                     $path=[IO.Path]::GetFullPath((Join-Path $output.Destination $name))
                     if (-not $path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or $seen.ContainsKey($path)) {throw 'Output manifest escapes its folder or repeats a file; originals kept.'}
@@ -1095,7 +1095,7 @@ function Get-OptiPlaylistReferenceCandidates([string]$Reference,[hashtable]$Budg
             $colon=$spelling.IndexOf(':')
             if($colon -ge 0 -and ($colon -ne 1 -or $spelling[0] -notmatch '[A-Za-z]' -or $spelling.IndexOf(':',2) -ge 0)){$literal=$false}
             foreach($part in $spelling.Replace('/','\').Split('\')){
-                if($part -notin '.','..' -and ($part.EndsWith(' ') -or $part.EndsWith('.'))){$literal=$false;break}
+                if($part -notin '.','..' -and ($part.EndsWith(' ',[StringComparison]::Ordinal) -or $part.EndsWith('.',[StringComparison]::Ordinal))){$literal=$false;break}
             }
             if(-not $literal){continue}
         }

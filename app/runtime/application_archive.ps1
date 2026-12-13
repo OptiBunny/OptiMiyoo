@@ -108,7 +108,7 @@ function Get-ApplicationArchiveInteger($Value,[long]$Minimum,[long]$Maximum) {
 function Get-ApplicationArchivePath([string]$Root,$Relative) {
     if($Relative -isnot [string] -or [string]::IsNullOrWhiteSpace($Relative) -or $Relative.Length -gt 4096 -or [IO.Path]::IsPathRooted($Relative) -or $Relative.Contains('\')){throw 'Archive paths must be bounded relative paths.'}
     foreach($part in $Relative.Split('/')) {
-        if($part -in '', '.', '..' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '[<>:"|?*\x00-\x1f]' -or $part -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(?:\.|$)'){throw 'Unsafe archive path component.'}
+        if($part -in '', '.', '..' -or $part.EndsWith('.',[StringComparison]::Ordinal) -or $part.EndsWith(' ',[StringComparison]::Ordinal) -or $part -match '[<>:"|?*\x00-\x1f]' -or $part -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(?:\.|$)'){throw 'Unsafe archive path component.'}
     }
     $prefix=[IO.Path]::GetFullPath($Root).TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
     $full=[IO.Path]::GetFullPath((Join-Path $Root $Relative.Replace('/',[IO.Path]::DirectorySeparatorChar)))

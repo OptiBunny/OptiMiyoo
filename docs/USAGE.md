@@ -34,6 +34,8 @@ or individual files. Each ZIP is treated as one game, so include all its discs o
 Finished files go into `DST`. Check the file extension if a disk is missing
 from the batch. An invisible character in an extension can make it look like
 a supported one. Check the actual format before renaming a copy.
+OptiMiyoo rejects names that end in a space or a dot. A soft hyphen after
+a dot counts as the last character, even if Windows hides it.
 
 Double-click `OptiMiyoo.bat` to use the `SRC` and `DST` folders beside it.
 If the launcher cannot select the install path, leave the original folder

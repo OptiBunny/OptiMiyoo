@@ -457,14 +457,22 @@ function Assert-ApplicationBrokerFileNames([hashtable]$Files,[string]$DataKind) 
     }
 }
 
-function Set-ApplicationBrokerParentCaseConflicts($State,[object[]]$Jobs) {
+function Set-ApplicationBrokerParentCaseConflicts($State,[object[]]$Jobs,[scriptblock]$CancellationCheck=$null) {
     $destination=Join-Path $State.OriginalRoot 'DST'
     $existing=New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach($relative in $State.DestinationSnapshot.Directories){$existing.Add($relative,$relative)}
+    # A single game can have many writes, and a late alias can affect
+    # every earlier owner of the folder. Poll during both walks.
+    $visited=0
+    foreach($relative in $State.DestinationSnapshot.Directories){
+        if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
+        $existing.Add($relative,$relative)
+    }
     $planned=New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     foreach($job in $Jobs){
+        if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
         if($job.BlockedReason){continue}
         foreach($write in $job.Writes){
+            if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
             $relative=Get-ApplicationBrokerRelative $write.Destination $destination
             $parts=$relative.Split('/');$count=$parts.Length-1
             if($write.Folder){$count=$parts.Length}
@@ -483,7 +491,10 @@ function Set-ApplicationBrokerParentCaseConflicts($State,[object[]]$Jobs) {
                 if($directory.Conflict){$job.BlockedReason=$reason}
                 elseif($directory.Name -cne $prefix){
                     $directory.Conflict=$true
-                    foreach($owner in $directory.Jobs.Values){$owner.BlockedReason=$reason}
+                    foreach($owner in $directory.Jobs.Values){
+                        if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
+                        $owner.BlockedReason=$reason
+                    }
                 }
             }
         }
@@ -650,6 +661,10 @@ function Start-ApplicationBrokerBatch {
     Assert-ApplicationBrokerInventory $state.DestinationSnapshot (Get-ApplicationBrokerTree $dst -MetadataOnly -CancellationCheck $CancellationCheck) 'Original output tree'
     Assert-ApplicationBrokerSnapshot $state.SourceSnapshot (Get-ApplicationBrokerTree (Join-Path $state.WorkRoot 'SRC') -MaximumEntries ([Math]::Max(1,$state.SourceSnapshot.Files.Count+$state.SourceSnapshot.Directories.Count)) -ExpectedFiles $state.SourceSnapshot.Files -CancellationCheck $CancellationCheck) 'Staged source tree'
     Assert-ApplicationBrokerSnapshot $state.DestinationSnapshot (Get-ApplicationBrokerTree (Join-Path $state.WorkRoot 'DST') -MaximumEntries ([Math]::Max(1,$state.DestinationSnapshot.Files.Count+$state.DestinationSnapshot.Directories.Count)) -ExpectedFiles $state.DestinationSnapshot.Files -CancellationCheck $CancellationCheck) 'Staged output tree'
+    # Record every descriptor as the source is pinned. Reuse its resolved
+    # path and avoid a second full inventory walk without cancellation.
+    $descriptorSnapshot=$null
+    if($SourcePolicy -eq 'Remove'){$descriptorSnapshot=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)}
     $sourcePins=New-Object 'System.Collections.Generic.Dictionary[string,IDisposable]' ([StringComparer]::OrdinalIgnoreCase)
     try {
     # Bind all trusted parsing to the initial copied bytes. Rehashing before and
@@ -657,7 +672,11 @@ function Start-ApplicationBrokerBatch {
     # CUE read, producing a plan unrelated to the source-removal baseline.
     foreach($relative in $state.SourceSnapshot.Files.Keys){
         $path=Join-Path $src $relative
-        $sourcePins.Add([IO.Path]::GetFullPath($path),(Open-VerifiedSourcePolicyFile -Path $path -ExpectedHash $state.SourceSnapshot.Files[$relative].Hash -Root $src -ReadOnly -CancellationCheck $CancellationCheck))
+        $record=$state.SourceSnapshot.Files[$relative]
+        $sourcePins.Add([IO.Path]::GetFullPath($path),(Open-VerifiedSourcePolicyFile -Path $path -ExpectedHash $record.Hash -Root $src -ReadOnly -CancellationCheck $CancellationCheck))
+        if($null -ne $descriptorSnapshot -and [IO.Path]::GetExtension($relative) -in @('.cue','.m3u','.m3u8')){
+            $descriptorSnapshot[$path]=$record
+        }
     }
     foreach($relative in $state.DestinationSnapshot.Files.Keys){
         $path=Join-Path $dst $relative
@@ -739,19 +758,12 @@ function Start-ApplicationBrokerBatch {
     }
     if($CancellationCheck){& $CancellationCheck}
     if($jobs.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
-    $descriptorSnapshot=$null
-    if($SourcePolicy -eq 'Remove') {
-        $descriptorSnapshot=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach($relative in $state.SourceSnapshot.Files.Keys) {
-            if([IO.Path]::GetExtension($relative) -in @('.cue','.m3u','.m3u8')){$descriptorSnapshot[(Join-Path $src $relative)]=$state.SourceSnapshot.Files[$relative]}
-        }
-    }
     $sourcePlan=& $sourceModule {param($src,$policy,$descriptors)New-SourcePolicyPlan $src $policy -DescriptorSnapshot $descriptors} $src $SourcePolicy $descriptorSnapshot
     foreach($job in $jobs){
         if($CancellationCheck){& $CancellationCheck}
         if(-not $job.BlockedReason){try{Assert-ApplicationBrokerFileNames $job.Files $job.DataKind;Assert-ApplicationBrokerJobPaths $state $Operation $job $archives}catch{$job.BlockedReason=$_.Exception.Message}}
     }
-    Set-ApplicationBrokerParentCaseConflicts $state $jobs.ToArray()
+    Set-ApplicationBrokerParentCaseConflicts $state $jobs.ToArray() -CancellationCheck $CancellationCheck
     $jobMap=@{};$conflicts=@{}
     foreach($job in $jobs){
         if($CancellationCheck){& $CancellationCheck}

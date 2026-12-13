@@ -452,7 +452,7 @@ function Get-ConversionCueDependencies([string]$Path,[string]$Root,$DescriptorCa
         if($track.StartsWith('\\?\',[StringComparison]::Ordinal) -or $track.StartsWith('\\.\',[StringComparison]::Ordinal)){throw 'An existing CUE has an unsupported device path; output kept.'}
         $colon=$track.IndexOf(':');if($colon -ge 0 -and ($colon -ne 1 -or $track.IndexOf(':',2) -ge 0)){throw 'An existing CUE has an unsupported stream or path syntax; output kept.'}
         # A leading slash belongs to the descriptor's volume, not the process drive.
-        if($track.StartsWith('\') -and -not $track.StartsWith('\\')){$track=[IO.Path]::Combine([IO.Path]::GetPathRoot($Path),$track.TrimStart('\'))}
+        if($track.StartsWith('\',[StringComparison]::Ordinal) -and -not $track.StartsWith('\\',[StringComparison]::Ordinal)){$track=[IO.Path]::Combine([IO.Path]::GetPathRoot($Path),$track.TrimStart('\'))}
         elseif(-not [IO.Path]::IsPathRooted($track)){$track=Join-Path ([IO.Path]::GetDirectoryName($Path)) $track}
         [IO.Path]::GetFullPath($track)
     }

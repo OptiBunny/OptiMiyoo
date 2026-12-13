@@ -5,8 +5,8 @@ function Assert-SourcePolicyPath([string]$Path,[string]$Root) {
     $full=[IO.Path]::GetFullPath($Path)
     $prefix=[IO.Path]::GetFullPath($Root).TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
     if (-not $full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {throw 'Source is outside SRC; original kept.'}
-    $item=Get-Item -LiteralPath $full -Force -ErrorAction Stop
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Source is not a regular file; original kept.'}
+    $attributes=[IO.File]::GetAttributes($full)
+    if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {throw 'Source is not a regular file; original kept.'}
     Assert-PlainOutputParents $full ([IO.Path]::GetPathRoot($full))
 }
 
@@ -666,10 +666,16 @@ function Get-SourcePolicyPublicationTargets([object[]]$Targets) {
     }
 }
 
-function Get-SourcePolicyProgressAction([scriptblock]$Progress,[string]$Stage,[string]$Detail) {
-    if (-not $Progress) {return $null}
-    # A progress renderer must not change the outcome of verified file operations.
-    $callback={param([long]$done,[long]$total) try {& $Progress $Stage $Detail $done $total | Out-Null} catch {}}.GetNewClosure()
+function Get-SourcePolicyProgressAction([scriptblock]$Progress,[string]$Stage,[string]$Detail,[scriptblock]$CancellationCheck=$null,[Management.Automation.PSCmdlet]$Caller=$null) {
+    if (-not $Progress -and -not $CancellationCheck -and -not $Caller) {return $null}
+    $callback={param([long]$done,[long]$total)
+        # Engine Stop is unconditional, even without an application callback.
+        if($Caller -and $Caller.Stopping){throw [Management.Automation.PipelineStoppedException]::new()}
+        # Keep trusted cancellation outside the best-effort renderer. Leave
+        # the completed hash for verification, including any genuine mismatch.
+        if($CancellationCheck -and ($done -eq 0 -or $done -lt $total)){& $CancellationCheck}
+        if($Progress){try {& $Progress $Stage $Detail $done $total | Out-Null} catch {}}
+    }.GetNewClosure()
     return [Action[long,long]]$callback
 }
 
@@ -734,22 +740,13 @@ function Open-SourcePolicyReadLease([string]$Path,[string]$Root) {
 function Open-VerifiedSourcePolicyFile {
     [CmdletBinding()]
     param([string]$Path,[string]$ExpectedHash,[string]$Root,[scriptblock]$Progress=$null,[switch]$ReadOnly,[scriptblock]$CancellationCheck=$null)
-    $verificationCommand=$PSCmdlet
     if($CancellationCheck){& $CancellationCheck}
     Assert-SourcePolicyPath $Path $Root
     $lease=$null;$transferred=$false
     try {
         if ($ReadOnly) {$lease=Open-SourcePolicyReadLease $Path $Root}
         else {$lease=Open-SourcePolicyRemovalLease $Path $Root}
-        $progressAction=Get-SourcePolicyProgressAction $Progress 'Checking originals' $Path
-        # Observe engine Stop even when the caller supplies no progress or
-        # cancellation callback, before transferring this native lease.
-        $callback={param([long]$done,[long]$total)
-            if($verificationCommand.Stopping){throw [Management.Automation.PipelineStoppedException]::new()}
-            if($CancellationCheck){& $CancellationCheck}
-            if($progressAction){$progressAction.Invoke($done,$total)}
-        }.GetNewClosure()
-        $verifyAction=[Action[long,long]]$callback
+        $verifyAction=Get-SourcePolicyProgressAction $Progress 'Checking originals' $Path -CancellationCheck $CancellationCheck -Caller $PSCmdlet
         $lease.Verify($ExpectedHash,$verifyAction)
         $transferred=$true
         return $lease
@@ -764,9 +761,9 @@ function Remove-SourcePolicyFile([string]$Path,$Lease) {
 
 function Open-SourcePolicyOutputs {
     [CmdletBinding()]
-    param([object[]]$Outputs,[scriptblock]$Progress=$null,[switch]$ForPublication,[Collections.Generic.List[IDisposable]]$PublicationLocks=$null,$OutputLocks=$null)
+    param([object[]]$Outputs,[scriptblock]$Progress=$null,[switch]$ForPublication,[Collections.Generic.List[IDisposable]]$PublicationLocks=$null,$OutputLocks=$null,[scriptblock]$CancellationCheck=$null)
+    if($ForPublication -and $CancellationCheck){throw 'Publication cannot be interrupted during installation.'}
     if($null -ne $OutputLocks -and ($ForPublication -or $OutputLocks -isnot [Collections.Generic.List[IDisposable]] -or $OutputLocks.Count -ne 0)){throw 'Output verification requires an empty caller-owned output lease collection outside publication mode.'}
-    $outputCommand=$PSCmdlet
     $locks=$OutputLocks
     if($null -eq $locks){$locks=New-Object 'System.Collections.Generic.List[System.IDisposable]'}
     if($ForPublication){
@@ -816,14 +813,8 @@ function Open-SourcePolicyOutputs {
                 }
                 $locks.Add($lock)
                 if ($ForPublication -and $stream.Length -ne [long]$file.Length) {throw ('Installed output length does not match the verified publication: '+$file.Path)}
-                $progressAction=Get-SourcePolicyProgressAction $Progress 'Checking installed outputs' $file.Path
-                # Observe engine Stop inside native hashing before handing off
-                # the complete lock set. Renderer errors remain best effort.
-                $hashCallback={param([long]$done,[long]$total)
-                    if($outputCommand.Stopping){throw [Management.Automation.PipelineStoppedException]::new()}
-                    if($progressAction){$progressAction.Invoke($done,$total)}
-                }.GetNewClosure()
-                $hash=[OptiMiyoo.SourceRemovalLeaseV128]::HashStream($stream,[Action[long,long]]$hashCallback)
+                $hashCallback=Get-SourcePolicyProgressAction $Progress 'Checking installed outputs' $file.Path -CancellationCheck $CancellationCheck -Caller $PSCmdlet
+                $hash=[OptiMiyoo.SourceRemovalLeaseV128]::HashStream($stream,$hashCallback)
                 if ($hash -ne $file.Hash) {throw ('Output changed after verification; original kept: '+$file.Path)}
             }
             if ($output.Folder) {
@@ -873,12 +864,12 @@ function Get-SourcePolicyDescriptorPaths([string]$Root,[scriptblock]$Cancellatio
                 foreach($path in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
                     if(++$entries -gt 100000){throw 'Source descriptor inventory exceeds the 100,000-entry limit. Split the collection and retry; originals kept.'}
                     if($CancellationCheck -and ($entries -band 63) -eq 0){& $CancellationCheck | Out-Null}
-                    $entry=Get-Item -LiteralPath $path -Force -ErrorAction Stop
-                    if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Source descriptor inventory contains a link; originals kept.'}
-                    if($entry.PSIsContainer){$pending.Enqueue($entry.FullName)}
-                    elseif($entry.Extension -in @('.cue','.m3u','.m3u8')) {
+                    $attributes=[IO.File]::GetAttributes($path)
+                    if($attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Source descriptor inventory contains a link; originals kept.'}
+                    if($attributes -band [IO.FileAttributes]::Directory){$pending.Enqueue($path)}
+                    elseif([IO.Path]::GetExtension($path) -in @('.cue','.m3u','.m3u8')) {
                         if($paths.Count -ge 1024){throw 'Source descriptor inventory exceeds the 1,024-descriptor limit. Split the collection and retry; originals kept.'}
-                        $paths.Add($entry.FullName)
+                        $paths.Add($path)
                     }
                 }
             } finally {$lease.Dispose()}
@@ -1263,18 +1254,22 @@ function Invoke-SourcePolicyCleanup($Plan,[scriptblock]$Report,[scriptblock]$Pro
         return
     }
     $referenceLeases=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase); $ownsCleanupContext=$false; $cleanupCancelled=$false; $contextCancellation=$null
+    # Both direct callers and the broker can cancel read-only verification.
+    # Do not pass this callback into the connected deletion transaction.
+    $contextCheck=$null
+    if($CancellationCheck){
+        $contextCancellation=[pscustomobject]@{Requested=$false}
+        $cleanupCallback=$CancellationCheck
+        $contextCheck={
+            if(& $cleanupCallback){$contextCancellation.Requested=$true;throw [OperationCanceledException]::new('Source cleanup cancelled; originals kept.')}
+        }.GetNewClosure()
+    }
     try {
         try {
             # The host holds the complete context across its final snapshot.
             # Direct callers capture and own the same protection here.
             if(-not $CleanupContext){
-                $ownsCleanupContext=$true;$contextCancellation=[pscustomobject]@{Requested=$false};$contextCheck=$null
-                if($CancellationCheck){
-                    $cleanupCallback=$CancellationCheck
-                    $contextCheck={
-                        if(& $cleanupCallback){$contextCancellation.Requested=$true;throw [OperationCanceledException]::new('Source cleanup cancelled; originals kept.')}
-                    }.GetNewClosure()
-                }
+                $ownsCleanupContext=$true
                 $CleanupContext=Open-SourcePolicyCleanupContext $Plan $Progress -InventoryGuard $InventoryGuard -ContextOwner ([ref]$CleanupContext) -CancellationCheck $contextCheck
             }
             $InventoryGuard=$CleanupContext.InventoryGuard;$referenceLeases=$CleanupContext.ReferenceLeases
@@ -1326,7 +1321,7 @@ function Invoke-SourcePolicyCleanup($Plan,[scriptblock]$Report,[scriptblock]$Pro
                 foreach ($id in $owners.Keys) {foreach ($output in $Plan.Jobs[$id].Outputs) {$outputs.Add($output)}}
                 try {
                     if ($outputs.Count -eq 0) {throw 'Verified outputs are missing; originals kept.'}
-                    $null=Open-SourcePolicyOutputs $outputs $Progress -OutputLocks $locks
+                    $null=Open-SourcePolicyOutputs $outputs $Progress -OutputLocks $locks -CancellationCheck $contextCheck
                     Assert-SourcePolicyInventoryGuard $Plan $inventoryGuard
                     foreach ($file in $candidates) {
                         try {
@@ -1334,10 +1329,13 @@ function Invoke-SourcePolicyCleanup($Plan,[scriptblock]$Report,[scriptblock]$Pro
                             if ($referenceLeases.ContainsKey($file.Path)) {
                                 $lease=$referenceLeases[$file.Path]
                                 # The copied CUE must also match the frozen planning snapshot.
-                                $lease.Verify($expected,(Get-SourcePolicyProgressAction $Progress 'Checking originals' $file.Path))
-                            } else {$lease=Open-VerifiedSourcePolicyFile $file.Path $expected $Plan.Root $Progress}
+                                $lease.Verify($expected,(Get-SourcePolicyProgressAction $Progress 'Checking originals' $file.Path -CancellationCheck $contextCheck))
+                            } else {$lease=Open-VerifiedSourcePolicyFile $file.Path $expected $Plan.Root $Progress -CancellationCheck $contextCheck}
                             $leases[$file.Path]=$lease
-                        } catch {$file.State='Failed'; $file.Reason=$_.Exception.Message; $bad=$true}
+                        } catch {
+                            if($contextCancellation -and $contextCancellation.Requested){throw}
+                            $file.State='Failed'; $file.Reason=$_.Exception.Message; $bad=$true
+                        }
                     }
                     if ($bad) {
                         foreach ($file in $candidates) {if ($file.State -eq 'Ready') {$file.State='Kept'; $file.Reason='A dependent original changed or could not be verified; complete source set kept.'}}
@@ -1363,7 +1361,16 @@ function Invoke-SourcePolicyCleanup($Plan,[scriptblock]$Report,[scriptblock]$Pro
                             if ([IO.Path]::GetExtension($file.Path) -ieq '.cue') {$descriptorFailed=$true}
                         }
                     }
-                } catch {foreach ($file in $candidates) {if ($file.State -ne 'Removed') {$file.State='Failed'; $file.Reason=$_.Exception.Message}}}
+                } catch {
+                    # A native hash can wrap OperationCanceledException. Only
+                    # acknowledge a stop actually requested by our callback.
+                    if($contextCancellation -and $contextCancellation.Requested){
+                        $cause=$_.Exception
+                        while($cause -and $cause -isnot [OperationCanceledException]){$cause=$cause.InnerException}
+                        if($cause){$cleanupCancelled=$true;break}
+                    }
+                    foreach ($file in $candidates) {if ($file.State -ne 'Removed') {$file.State='Failed'; $file.Reason=$_.Exception.Message}}
+                }
                 finally {
                     foreach ($path in $leases.Keys) {if (-not $referenceLeases.ContainsKey($path)) {$leases[$path].Dispose()}}
                     if ($locks) {foreach ($lock in $locks) {$lock.Dispose()}}

@@ -246,14 +246,17 @@ function Assert-PlaylistName([string]$Name) {
     Assert-RelativeName $Name
     if ($Name.Contains('#') -or $Name.Contains('|') -or $Name.Contains(';')) { throw "Playlist name contains #, | or semicolon: $Name. Rename the file or ZIP member." }
 }
-function Get-SourceFiles([string]$Directory) {
+function Get-SourceFiles([string]$Directory,[scriptblock]$CancellationCheck=$null) {
     $pending=[System.Collections.Generic.Stack[string]]::new()
     $pending.Push($Directory); [long]$found=0
     while ($pending.Count -gt 0) {
+        if($CancellationCheck){& $CancellationCheck}
         $dir=$pending.Pop()
         Show-PreparationProgress 'Scanning SRC' $dir $found -1 'files'
         $entries=[IO.DirectoryInfo]::new($dir).GetFileSystemInfos()
+        $inspected=0
         foreach ($item in @($entries | Sort-Object Name)) {
+            if($CancellationCheck -and $inspected++ % 128 -eq 0){& $CancellationCheck}
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 Write-Event 'WARNING' ('IGNORED LINK: '+$item.FullName)
                 continue
@@ -334,18 +337,21 @@ function Copy-FileVerified([string]$Source,[string]$Destination,[string]$Name) {
         finally {if ($inputStream) { $inputStream.Dispose() }}
     }
 }
-function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[string]$System='',$MarkedCue=$null) {
+function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[string]$System='',$MarkedCue=$null,[scriptblock]$CancellationCheck=$null) {
     Assert-ArchiveSandboxMemberBudget $Archive
+    $extensions=[Collections.Generic.HashSet[string]]::new([string[]]@($script:DiskExtensions),[StringComparer]::OrdinalIgnoreCase)
     $seen=New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
     $disks=New-Object 'System.Collections.Generic.List[string]'
+    $inspected=0
     foreach ($entry in $Archive.Entries) {
+        if($CancellationCheck -and $inspected++ % 128 -eq 0){& $CancellationCheck}
         $directory=$entry.FullName.EndsWith('/')
         if ($directory -and $entry.Length -ne 0) {throw 'A ZIP directory entry contains data. Archive is malformed; source kept.'}
         $name=$entry.FullName.TrimEnd('/')
         Assert-RelativeName $name
         if ($seen.ContainsKey($name)) { throw "Duplicate ZIP path (including letter case): $name" }
         $seen.Add($name,$directory)
-        if (-not $directory -and [IO.Path]::GetExtension($name) -in $script:DiskExtensions) {
+        if (-not $directory -and $extensions.Contains([IO.Path]::GetExtension($name))) {
             Assert-PlaylistName $name
             if ($entry.Length -eq 0) { throw "Empty media file: $name" }
             $disks.Add($name)
@@ -363,6 +369,7 @@ function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[stri
     }
     $tracks=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in @($disks | Where-Object {[IO.Path]::GetExtension($_) -eq '.cue'})) {
+        if($CancellationCheck){& $CancellationCheck}
         $entry=$Archive.GetEntry($name)
         $text=if ($System -eq 'PS') {
             Read-PlayStationCueText $ZipPath $Archive $entry
@@ -603,23 +610,28 @@ function Get-TapeSupportIssue([string[]]$Names,$Support) {
     return $null
 }
 
-function Get-Jobs([string]$SourceRoot, $Profile) {
+function Get-Jobs([string]$SourceRoot, $Profile,[scriptblock]$CancellationCheck=$null) {
     $prefix=$SourceRoot.TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
-    $files=@(Get-SourceFiles $SourceRoot)
+    $files=@(Get-SourceFiles $SourceRoot -CancellationCheck $CancellationCheck)
     Show-PreparationProgress 'Scanning SRC' 'Source file list collected.' $files.Count $files.Count 'files' -Force
-    $zipFiles=@($files | Where-Object {$_.Extension -eq '.zip'} | Sort-Object FullName); $queued=0
+    # PowerShell can ignore characters such as a soft hyphen during -in and
+    # -eq. Only literal extensions may select a source for publication or removal.
+    $extensions=[Collections.Generic.HashSet[string]]::new([string[]]$Profile.Extensions,[StringComparer]::OrdinalIgnoreCase)
+    $zipFiles=@($files | Where-Object {[StringComparer]::OrdinalIgnoreCase.Equals($_.Extension,'.zip')} | Sort-Object FullName); $queued=0
     Show-PreparationProgress 'Grouping ZIP inputs' 'Each archive forms one input set.' 0 $zipFiles.Count 'ZIPs'
     foreach ($file in $zipFiles) {
+        if($CancellationCheck -and $queued % 128 -eq 0){& $CancellationCheck}
         Show-PreparationProgress 'Grouping ZIP inputs' $file.Name $queued $zipFiles.Count 'ZIPs'
         $relative=$file.FullName.Substring($prefix.Length).Replace('\','/')
         [pscustomobject]@{System=$Profile.Folder; Source=$relative; SourceKey=('zip:'+$relative); Stem=$relative.Substring(0,$relative.Length-4); Zip=$file.FullName; Disks=@(); Error=$null}
         $queued++; Show-PreparationProgress 'Grouping ZIP inputs' $file.Name $queued $zipFiles.Count 'ZIPs'
     }
     $cueTracks=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    if ('.cue' -in $Profile.Extensions) {
-        $cues=@($files | Where-Object {$_.Extension -eq '.cue'}); $checkedCues=0
+    if ($extensions.Contains('.cue')) {
+        $cues=@($files | Where-Object {[StringComparer]::OrdinalIgnoreCase.Equals($_.Extension,'.cue')}); $checkedCues=0
         Show-PreparationProgress 'Reading CUE references' 'Finding companion tracks.' 0 $cues.Count 'CUEs'
         foreach ($cue in $cues) {
+            if($CancellationCheck){& $CancellationCheck}
             Show-PreparationProgress 'Reading CUE references' $cue.Name $checkedCues $cues.Count 'CUEs'
             try {
                 foreach ($track in @(Get-CueFiles $cue.FullName)) {
@@ -630,15 +642,16 @@ function Get-Jobs([string]$SourceRoot, $Profile) {
         }
     }
     $groups=New-WindowsNameMap -InferredTitle
-    $looseFiles=@($files | Where-Object {$_.Extension -in $Profile.Extensions -and -not $cueTracks.Contains($_.FullName)} | Sort-Object FullName); $grouped=0
+    $looseFiles=@($files | Where-Object {$extensions.Contains($_.Extension) -and -not $cueTracks.Contains($_.FullName)} | Sort-Object FullName); $grouped=0
     Show-PreparationProgress 'Grouping loose media' 'Matching disk and tape labels.' 0 $looseFiles.Count 'files'
     foreach ($file in $looseFiles) {
+        if($CancellationCheck -and $grouped % 128 -eq 0){& $CancellationCheck}
         $relative=$file.FullName.Substring($prefix.Length).Replace('\','/')
         $identity=Get-PlaylistMediaIdentity $relative;$stem=$identity.Stem
         if (-not $groups.ContainsKey($stem)) {
             # A loose title may equal a ZIP's displayed filename. Keep its
             # transaction identity separate while preserving visible names.
-            $groups[$stem]=[pscustomobject]@{System=$Profile.Folder; Source=$stem; SourceKey=('files:'+$stem); Stem=$stem; Zip=$null; Disks=(New-Object 'System.Collections.Generic.List[object]'); Error=$null}
+            $groups[$stem]=[pscustomobject]@{System=$Profile.Folder; Source=$stem; SourceKey=('files:'+$stem); Stem=$stem; Zip=$null; Disks=[Collections.Generic.List[object]]::new(); Error=$null}
         }
         $group=$groups[$stem]
         # An invariant title match can include distinct Windows spellings.
@@ -658,12 +671,25 @@ function Get-Jobs([string]$SourceRoot, $Profile) {
     $orderedGroups=@($groups.Values | Sort-Object Stem); $ordered=0
     Show-PreparationProgress 'Ordering game files' 'Checking file labels and playback order.' 0 $orderedGroups.Count 'sets'
     foreach ($group in $orderedGroups) {
+        if($CancellationCheck -and $ordered % 128 -eq 0){& $CancellationCheck}
         if ($group.Disks.Count -gt 1) {
-            $tags=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            $tags=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $keys=[string[]]::new($group.Disks.Count); $numeric=$true; $i=0
             foreach ($disk in $group.Disks) {
-                if (-not $disk.Tagged -or -not $tags.Add((Get-NaturalDiskKey $disk.Tag))) {$group.Error='Ambiguous set: repeated disk number or mixed numbered/unnumbered files. Separate alternate releases.'}
+                if ($disk.Tagged) {$keys[$i]=Get-NaturalDiskKey $disk.Tag}
+                if (-not $disk.Tagged -or -not $tags.Add($keys[$i])) {$group.Error='Ambiguous set: repeated disk number or mixed numbered/unnumbered files. Separate alternate releases.'}
+                if ($keys[$i] -cnotmatch '^[0-9]+$') {$numeric=$false}
+                $i++
             }
-            $group.Disks=@($group.Disks | Sort-Object @{Expression={Get-NaturalDiskKey $_.Tag}},@{Expression={Get-NaturalDiskKey $_.Name}})
+            if ($numeric -and -not $group.Error) {
+                # Unique numeric keys already include the digit count. No two
+                # can tie, so their order never depends on the full filename.
+                $group.Disks=$group.Disks.ToArray()
+                # Select the non-generic overload to sort the original disks in place.
+                [Array]::Sort([Array]$keys,[Array]$group.Disks,[Collections.IComparer][StringComparer]::Ordinal)
+            } else {
+                $group.Disks=@($group.Disks | Sort-Object @{Expression={Get-NaturalDiskKey $_.Tag}},@{Expression={Get-NaturalDiskKey $_.Name}})
+            }
         } else {
             $group.Disks=$group.Disks.ToArray()
         }
@@ -734,7 +760,7 @@ function Get-SbiCompanions([string]$DiskPath) {
     $parent=[IO.Path]::GetDirectoryName($DiskPath)
     $stem=[IO.Path]::GetFileNameWithoutExtension($DiskPath)
     foreach ($item in @(Get-ChildItem -LiteralPath $parent -File -Force -Filter ($stem+'.sbi'))) {
-        if ($item.Extension -eq '.sbi' -and $item.BaseName -eq $stem) {$item}
+        if ([StringComparer]::OrdinalIgnoreCase.Equals($item.Extension,'.sbi') -and [StringComparer]::OrdinalIgnoreCase.Equals($item.BaseName,$stem)) {$item}
     }
 }
 
@@ -845,6 +871,28 @@ function Read-PlayStationCueText([string]$Path,[IO.Compression.ZipArchive]$Archi
                     throw ('PlayStation CUE TRACK and INDEX commands require ordinary spaces before the keyword and immediately after it for PCSX ReARMed: '+$name+'. Keep the track values unchanged. Original files kept.')
                 }
             }
+            if ([Text.Encoding]::UTF8.GetByteCount($line) -gt 255) {
+                # PCSX treats each 255-byte read as a new record. Keep byte
+                # offsets while inspecting ASCII delimiters only. Never use
+                # this projection as the filename or as returned CUE text.
+                $record=[Text.Encoding]::ASCII.GetString([Text.Encoding]::UTF8.GetBytes($line))
+                $record=$record -creplace '^(?: {255})+', ''
+                $split=$false
+                if ($record -cmatch '^ *FILE [ \t\f\v]*(?:"[^"]+|[^" \t\f\v]+)') {
+                    # scanf needs the filename, not the closing quote or type.
+                    $split=$Matches[0].Length -gt 255
+                } elseif ($record -cmatch '^ *(?:TRACK|INDEX|PREGAP) ') {
+                    $split=$record.TrimEnd().Length -gt 255
+                }
+                # Even a continuation of an ignored comment can become a command.
+                for ($offset=255; -not $split -and $offset -lt $record.Length; $offset+=255) {
+                    $chunk=$record.Substring($offset,[Math]::Min(255,$record.Length-$offset))
+                    $split=$chunk -cmatch '^ *(?:FILE|TRACK|INDEX|PREGAP)(?: |$)'
+                }
+                if ($split) {
+                    throw ('PlayStation CUE crosses a 255-byte PCSX ReARMed record boundary: '+$name+'. Shorten the line or filename and update matching FILE entries. Original files kept.')
+                }
+            }
         }
         return $text
     } finally {if ($stream) {$stream.Dispose()}}
@@ -917,14 +965,14 @@ function Assert-OwnedPlaylist([string]$Path,[string]$Stem,[string[]]$Lines=$null
     if ($count -eq 0) {throw 'Existing playlist is empty; output left alone.'}
 }
 
-function Get-GameMediaNames($Job,[ValidateSet('Auto','Zip','Loose','Folders')][string]$Storage='Zip',[ValidateSet('Auto','Zip','Loose','Folders')][string]$SingleStorage='Auto') {
+function Get-GameMediaNames($Job,[ValidateSet('Auto','Zip','Loose','Folders')][string]$Storage='Zip',[ValidateSet('Auto','Zip','Loose','Folders')][string]$SingleStorage='Auto',[scriptblock]$CancellationCheck=$null) {
     $diskNames=@(); $contentNames=@(); $markedCue=$null; $looseCompanions=@(); $ambiguousSidecars=$false
     if ($Job.Zip) {
         $archive=Open-ArchiveWithBudget -Path $Job.Zip -Profile Media
         try {
             if ($Job.Profile.Folder -eq 'DOS') {
-                $diskNames=@(Get-ZipDisks $archive $job.Zip $Job.Profile.Folder -MarkedCue ([ref]$markedCue))
-            } else {$diskNames=@(Get-ZipDisks $archive $job.Zip $Job.Profile.Folder)}
+                $diskNames=@(Get-ZipDisks $archive $job.Zip $Job.Profile.Folder -MarkedCue ([ref]$markedCue) -CancellationCheck $CancellationCheck)
+            } else {$diskNames=@(Get-ZipDisks $archive $job.Zip $Job.Profile.Folder -CancellationCheck $CancellationCheck)}
             $effectiveStorage=if ($diskNames.Count -gt 1) {$Storage} else {$SingleStorage}
             if ($Job.Profile.Folder -eq 'AMIGA' -and $diskNames.Count -gt 0 -and $effectiveStorage -in 'Auto','Zip') {
                 Assert-ZipClassicDirectory -Path $Job.Zip
@@ -1092,7 +1140,7 @@ function Get-PreservedPlaylistLines([string[]]$DiskNames,[string]$Stem,[string]$
     }
 }
 
-function Set-PlaylistOutputConflicts([object[]]$Jobs) {
+function Set-PlaylistOutputConflicts([object[]]$Jobs,[scriptblock]$CancellationCheck=$null) {
     # Index each planned target and visible candidate once. Case-insensitive equality and
     # ancestor lookups preserve the pairwise overlap rules without O(n^2) scans.
     $owners=New-WindowsNameMap
@@ -1105,6 +1153,7 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
     $visibleKeys=[Collections.Generic.List[string]]::new()
     Show-PreparationProgress 'Indexing output paths' 'Collecting installation and retirement paths.' 0 $Jobs.Count 'sets'
     for ($i=0;$i -lt $Jobs.Count;$i++) {
+        if($CancellationCheck -and $i % 128 -eq 0){& $CancellationCheck}
         if ($Jobs[$i].OutputPlan) {
             $seenWrites=[Collections.Generic.SortedSet[string]]::new($pathComparer)
             foreach ($target in @($Jobs[$i].OutputPlan.Writes)) {
@@ -1133,9 +1182,14 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
                 if (-not $seen.Add($key)) {continue}
                 if (-not $activeTargets.Contains($key) -and $inspectedTargets.Add($key)) {
                     try {
-                        $null=Get-Item -LiteralPath $key -Force -ErrorAction Stop
+                        # Windows PowerShell can return no item and no error for
+                        # a missing path under a literal bracketed directory.
+                        # Confirm absence before allowing overlapping retirements.
+                        if($null -eq (Get-Item -LiteralPath $key -Force -ErrorAction Stop)){
+                            $null=[IO.File]::GetAttributes($key)
+                        }
                         [void]$activeTargets.Add($key)
-                    } catch [System.Management.Automation.ItemNotFoundException] {
+                    } catch [System.Management.Automation.ItemNotFoundException],[IO.FileNotFoundException],[IO.DirectoryNotFoundException] {
                         # Only a missing path is an inactive retirement candidate.
                         # Access and other inspection failures stop planning.
                     }
@@ -1183,6 +1237,7 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs) {
     $candidateParents=[Collections.Generic.List[string]]::new()
     Show-PreparationProgress 'Checking output path conflicts' 'Checking shared paths and parent collections.' 0 $keys.Count 'paths'
     foreach ($key in $keys) {
+        if($CancellationCheck -and $checked % 128 -eq 0){& $CancellationCheck}
         $participants=$null
         if ($owners.ContainsKey($key)) {$participants=$owners[$key]}
         # Legacy layout candidates can coincide without either ever existing.
@@ -1448,6 +1503,7 @@ function Get-PlaylistOutputPlan($Job,[string]$SourceRoot,[string]$DestinationRoo
 function Get-PlaylistOwnedMedia([string]$Path,[string]$Stem,[string]$Root,$Plan=$null) {
     $owned=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {return $owned}
+    $extensions=[Collections.Generic.HashSet[string]]::new([string[]]@($script:DiskExtensions),[StringComparer]::OrdinalIgnoreCase)
     $utf8Preamble=$false;$lines=Read-PlaylistLines $Path -Utf8Preamble ([ref]$utf8Preamble)
     $depth=@($Stem.Split('/')).Count-1
     $prefix=('../'*$depth)+'.hidden/'+$Stem
@@ -1477,7 +1533,7 @@ function Get-PlaylistOwnedMedia([string]$Path,[string]$Stem,[string]$Root,$Plan=
         if ([string]::IsNullOrWhiteSpace($line)) {continue}
         if ($references.ContainsKey($line)) {
             $reference=$references[$line];$member=$reference.MemberName;$target=$reference.Destination
-            if ([IO.Path]::GetExtension($member) -notin $script:DiskExtensions) {throw 'Existing loose playlist references media outside the selected system profile; output left alone.'}
+            if (-not $extensions.Contains([IO.Path]::GetExtension($member))) {throw 'Existing loose playlist references media outside the selected system profile; output left alone.'}
             if (-not $owned.ContainsKey($target)) {$owned[$target]=[Collections.Generic.List[string]]::new()}
             $owned[$target].Add($member)
             if (-not $reference.Archive) {$looseMedia.Add($reference)}
@@ -1491,7 +1547,7 @@ function Get-PlaylistOwnedMedia([string]$Path,[string]$Stem,[string]$Root,$Plan=
         $target=Join-Path $Root ('.hidden/'+$Stem+$suffix).Replace('/',[IO.Path]::DirectorySeparatorChar)
         if (-not $owned.ContainsKey($target)) {$owned[$target]=[Collections.Generic.List[string]]::new()}
         $member=$line.Substring($offset)
-        if ([IO.Path]::GetExtension($member) -notin $script:DiskExtensions) {throw 'Existing playlist references media outside the selected system profile; output left alone.'}
+        if (-not $extensions.Contains([IO.Path]::GetExtension($member))) {throw 'Existing playlist references media outside the selected system profile; output left alone.'}
         $owned[$target].Add($member)
     }
     foreach ($reference in $looseMedia) {
@@ -1773,7 +1829,10 @@ function Update-PlaylistReferenceIndex($Index,[string]$OwnPlaylist,$ReplacedTarg
         $directory=$pending.Pop();Assert-PlainOutputParents (Join-Path $directory '_') $Index.Root
         foreach($file in (New-Object IO.DirectoryInfo($directory)).GetFileSystemInfos()){
             if(++$count -gt 100000){throw 'Output ownership inspection exceeds its entry limit.'}
-            if($PrivateTargets -and (Test-PlaylistReferenceTarget $file.FullName $PrivateTargets)){continue}
+            # Exact includes private files and folders. Prune a private folder
+            # before pushing it, so its children are never in this traversal.
+            # Replaced CUEs below still need the separate ancestor test.
+            if($PrivateTargets -and $PrivateTargets.Exact.Contains($file.FullName)){continue}
             $folder=[bool]($file.Attributes -band [IO.FileAttributes]::Directory)
             if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){
                 if($folder -or $file.Extension -in '.m3u','.m3u8','.cue'){throw 'An output link prevents checking playlist or CUE ownership. Output left alone.'}

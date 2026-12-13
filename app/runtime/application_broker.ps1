@@ -16,7 +16,11 @@ function Assert-PlainOutputParents([string]$Path,[string]$Root) {
     $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd('\','/')
     $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
     while($parent -and $parent.Length -ge $rootFull.Length){
-        if(Test-Path -LiteralPath $parent){$item=Get-Item -LiteralPath $parent -Force;if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Broker path parent is a link or is not a directory.'}}
+        # Recheck each ancestor. Only a missing output parent is allowed.
+        $attributes=$null
+        try{$attributes=[IO.File]::GetAttributes($parent)}
+        catch [IO.FileNotFoundException]{}catch [IO.DirectoryNotFoundException]{}
+        if($null -ne $attributes -and (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint))){throw 'Broker path parent is a link or is not a directory.'}
         if($parent.Equals($rootFull,[StringComparison]::OrdinalIgnoreCase)){break}
         $parent=[IO.Path]::GetDirectoryName($parent)
     }
@@ -395,6 +399,7 @@ function Get-ApplicationBrokerArchive($Module,[string]$Path,[ValidateSet('','C64
             $profile='Floppy';$extension='.g64';if($inspectMedia -eq 'ZX'){$extension='.dsk'}
             $extensions=@($extension);if($renamedNames -and $renamedNames.Count){$extensions+=@('.m3u','.m3u8','.cue')}
             $inspection=@{InspectExtensions=$extensions;InspectPayload={param($stream,$length,$name)
+                if($cancel){$null=& $cancel}
                 if([IO.Path]::GetExtension($name) -in '.m3u','.m3u8','.cue'){
                     Assert-ConversionDescriptorStream $stream $length $name $renamedNames;return $true
                 }
@@ -405,9 +410,7 @@ function Get-ApplicationBrokerArchive($Module,[string]$Path,[ValidateSet('','C64
         $archive=Open-ArchiveWithBudget -Path $path -Profile $profile
         try {
             if($cancel){& $cancel}
-            $progress=$null
-            if($cancel){$progress={param($index,$count,$done,$total)& $cancel}.GetNewClosure()}
-            $manifest=Invoke-ArchiveSandbox -ZipPath $path -Archive $archive -Profile $profile -Operation Hash -Progress $progress @inspection
+            $manifest=Invoke-ArchiveSandbox -ZipPath $path -Archive $archive -Profile $profile -Operation Hash -CancellationCheck $cancel @inspection
             if($cancel){& $cancel}
             return $manifest
         } finally {$archive.Dispose()}
@@ -508,11 +511,14 @@ function Assert-ApplicationBrokerOutputParentCase([string]$Parent,[string]$Root,
     }
 }
 
-function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null) {
+function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null,[scriptblock]$CancellationCheck=$null) {
     $manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$sourceRoot=Join-Path $State.OriginalRoot 'SRC'
     if($Job.Zip){
-        $archiveFiles=Get-ApplicationBrokerArchive $Module ([string]$Job.Zip)
-        foreach($name in $archiveFiles.Keys){Add-ApplicationBrokerExpectedFile $manifest $name $archiveFiles[$name]}
+        $archiveFiles=Get-ApplicationBrokerArchive $Module ([string]$Job.Zip) -CancellationCheck $CancellationCheck
+        foreach($name in $archiveFiles.Keys){
+            if($CancellationCheck -and $manifest.Count % 128 -eq 0){& $CancellationCheck}
+            Add-ApplicationBrokerExpectedFile $manifest $name $archiveFiles[$name]
+        }
         return $manifest
     }
     $preserveLoose=$Plan -and $Plan.PreserveLoose
@@ -531,6 +537,7 @@ function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null) {
         }
     )
     foreach($source in $sources){
+        if($CancellationCheck -and $manifest.Count % 128 -eq 0){& $CancellationCheck}
         $key=Get-ApplicationBrokerRelative $source.Path $sourceRoot
         if($preserveLoose -and -not [string]::Equals($source.Name,$key,[StringComparison]::Ordinal)){throw 'Auto source plan differs from the original source path.'}
         if(-not $State.SourceSnapshot.Files.ContainsKey($key)){throw 'A required source file was not present in the frozen snapshot.'}
@@ -659,11 +666,15 @@ function Start-ApplicationBrokerBatch {
     if($CancellationCheck){& $CancellationCheck}
     $module=Get-ApplicationBrokerModule $Operation;$sourceModule=Get-ApplicationBrokerModule 'Playlist'
     $jobs=New-Object 'System.Collections.Generic.List[object]';$profile=$null;$archives=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    # Per-game media errors remain local. A failed host callback must stop
+    # planning before another input is read or a batch is registered.
+    $pollState=@{Failed=$false}
+    $checkMembers={try{$null=& $CancellationCheck}catch{$pollState.Failed=$true;throw}}.GetNewClosure()
     if($Operation -eq 'Playlist'){
         $profiles=Get-Content -LiteralPath (Join-Path $script:ApplicationBrokerCodeRoot 'systems.json') -Raw | ConvertFrom-Json
         $selected=@($profiles | Where-Object {$_.Folder -eq $System})
         if($selected.Count -ne 1){throw 'Unknown application system profile.'};$profile=$selected[0]
-        $raw=@(& $module {param($src,$profile) $script:DiskExtensions=@($profile.Extensions);Get-Jobs $src $profile} $src $profile)
+        $raw=@(& $module {param($src,$profile,$cancel) $script:DiskExtensions=@($profile.Extensions);Get-Jobs $src $profile -CancellationCheck $cancel} $src $profile $checkMembers)
         if($raw.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
         & $module {param($raw,$extension,$cancel)Set-PlaylistSourceNameConflicts $raw $extension $cancel} $raw $profile.Playlist $CancellationCheck
         foreach($sourceJob in $raw){
@@ -673,25 +684,25 @@ function Start-ApplicationBrokerBatch {
             $job=New-ApplicationBrokerJob $sourceJob.SourceKey $sourceJob $null
             try {
                 if($sourceJob.Error){throw $sourceJob.Error}
-                $media=& $module {param($job,$storage,$singleStorage)Get-GameMediaNames $job $storage $singleStorage} $sourceJob $Storage $SingleStorage
+                $media=& $module {param($job,$storage,$singleStorage,$cancel)Get-GameMediaNames $job $storage $singleStorage -CancellationCheck $cancel} $sourceJob $Storage $SingleStorage $checkMembers
                 if(@($media.DiskNames).Count -eq 0){$job.BlockedResult='Skipped';throw 'No supported media images for this system.'}
                 $plan=& $module {param($job,$src,$dst,$storage,$media,$singleStorage)Get-PlaylistOutputPlan $job $src $dst $storage $media $singleStorage} $sourceJob $src $dst $Storage $media $SingleStorage
                 $sourceJob.OutputPlan=$plan;$job.Plan=$plan;$job.Writes=@($plan.Writes);$job.Retired=@($plan.Retired)
-                $job.Files=Get-ApplicationBrokerExpectedFiles $state $module $sourceJob $plan
+                $job.Files=Get-ApplicationBrokerExpectedFiles $state $module $sourceJob $plan -CancellationCheck $checkMembers
                 if($plan.PreserveZip){$job.ContainerHash=$state.SourceSnapshot.Files[(Get-ApplicationBrokerRelative $sourceJob.Zip $src)].Hash}
                 $job.DiskNames=@($media.DiskNames)
                 $job.DataKind='Folder';if($plan.ZipMode){$job.DataKind='Zip'}elseif($plan.LooseFiles){$job.DataKind='Files'}
                 if($plan.HasPlaylist){$job.PlaylistText=$plan.PlaylistText}
                 $job.Conflicts=@(@($plan.Writes)+@($plan.Retired)+@($plan.VisibleCandidates) | Where-Object {Test-Path -LiteralPath $_.Destination})
-            } catch {$job.BlockedReason=$_.Exception.Message}
+            } catch {if($pollState.Failed){throw};$job.BlockedReason=$_.Exception.Message}
             try {$job.Paths=@(& $module {param($job)Get-JobSourcePaths $job} $sourceJob)} catch {$job.Paths=@($sourceJob.Disks | ForEach-Object {$_.Path});if($sourceJob.Zip){$job.Paths=@($sourceJob.Zip)};$job.SourceBlockReason='Source references could not be resolved.'}
             $jobs.Add($job)
         }
-        & $module {param($raw)Set-PlaylistOutputConflicts $raw} $raw
+        & $module {param($raw,$cancel)Set-PlaylistOutputConflicts $raw -CancellationCheck $cancel} $raw $checkMembers
         foreach($job in $jobs){if($job.SourceJob.Error){$job.BlockedReason=$job.SourceJob.Error}}
     } elseif($Operation -in 'C64','ZX'){
         $System=@{C64='COMMODORE';ZX='ZXS'}[$Operation]
-        $raw=@(& $module {param($src,$dst,$storage,$operation)Get-ConversionSourceGroups $src $dst $storage $operation} $src $dst $Storage $Operation)
+        $raw=@(& $module {param($src,$dst,$storage,$operation,$cancel)Get-ConversionSourceGroups $src $dst $storage $operation -CancellationCheck $cancel} $src $dst $Storage $Operation $CancellationCheck)
         if($raw.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
         foreach($group in $raw){
             if($CancellationCheck){& $CancellationCheck}
@@ -703,11 +714,12 @@ function Start-ApplicationBrokerBatch {
                 # completion claims. Companion bytes remain exact source hashes.
                 $renamedNames=& $module {param($items)Get-ConversionRenameMap $items} $group.Items
                 foreach($member in $group.Items){
+                    if($job.Files.Count % 128 -eq 0){& $checkMembers}
                     $key=Get-ApplicationBrokerRelative $member.InputPath $src
                     if(-not $state.SourceSnapshot.Files.ContainsKey($key)){throw 'Converter input was not present in the frozen source manifest.'}
                     $input=$state.SourceSnapshot.Files[$key]
                     if($member.Type -eq 'Zip'){
-                        if(-not $archives.ContainsKey($member.InputPath)){$archives[$member.InputPath]=Get-ApplicationBrokerArchive $module $member.InputPath -InspectMedia $Operation -RenamedNames $renamedNames}
+                        if(-not $archives.ContainsKey($member.InputPath)){$archives[$member.InputPath]=Get-ApplicationBrokerArchive $module $member.InputPath -InspectMedia $Operation -RenamedNames $renamedNames -CancellationCheck $checkMembers}
                         $input=$archives[$member.InputPath][$member.EntryName]
                     }
                     if(-not $input){throw 'Converter archive member was not present in the frozen source manifest.'}
@@ -721,7 +733,7 @@ function Start-ApplicationBrokerBatch {
                 $job.Writes=@($plan.DataWrites);$job.Retired=@()
                 $job.DataKind='Zip';if($plan.LooseFiles){$job.DataKind='Files'}elseif($plan.DataWrites[0].Folder){$job.DataKind='Folder'}
                 $job.Conflicts=@($plan.DataWrites | Where-Object {Test-Path -LiteralPath $_.Destination})
-            } catch {$job.BlockedReason=$_.Exception.Message}
+            } catch {if($pollState.Failed){throw};$job.BlockedReason=$_.Exception.Message}
             $jobs.Add($job)
         }
     }

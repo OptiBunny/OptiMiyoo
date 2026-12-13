@@ -212,11 +212,14 @@ function Invoke-ArchiveSandbox {
           [ValidateSet('Media','Floppy')][string]$Profile='Media',
           [ValidateSet('Hash','Extract','Read','File')][string]$Operation='Hash',
           [int]$EntryIndex=-1,[string]$Destination,[long]$MaximumBytes=16777216,[scriptblock]$Progress=$null,
-          [ValidateSet('.g64','.dsk','.m3u','.m3u8','.cue')][string[]]$InspectExtensions=@(),[scriptblock]$InspectPayload=$null)
+          [ValidateSet('.g64','.dsk','.m3u','.m3u8','.cue')][string[]]$InspectExtensions=@(),[scriptblock]$InspectPayload=$null,
+          [scriptblock]$CancellationCheck=$null)
     if ((Get-Command Test-ApplicationWorker -ErrorAction SilentlyContinue) -and (Test-ApplicationWorker)) {
+        if($PSBoundParameters.ContainsKey('CancellationCheck')){throw 'Archive cancellation checks are host-only.'}
         if($InspectExtensions.Count -or $InspectPayload){throw 'Archive payload inspection is host-only.'}
         return (Invoke-ApplicationArchive @PSBoundParameters)
     }
+    if($CancellationCheck -and $Operation -ne 'Hash'){throw 'Only archive planning can supply a cancellation check.'}
     if(($InspectExtensions.Count -gt 0) -ne ($null -ne $InspectPayload) -or ($InspectPayload -and ($Operation -ne 'Hash' -or $EntryIndex -ne -1))){throw 'Invalid trusted archive inspection request.'}
     $inspection=New-Object 'Collections.Generic.HashSet[int]'
     $toolRoot=Join-Path (Get-OptiScratchRoot) ('oas_'+[Guid]::NewGuid().ToString('N').Substring(0,16))
@@ -229,11 +232,17 @@ function Invoke-ArchiveSandbox {
         Assert-ArchiveSandboxMemberNames $Archive -RequireConsistentDirectoryCase:($Operation -eq 'Extract')
         Assert-ArchiveSandboxOutputPaths $Archive $Operation $Destination
         if($InspectPayload){
+            $literalExtensions=[Collections.Generic.HashSet[string]]::new($InspectExtensions,[StringComparer]::OrdinalIgnoreCase)
             [long]$inspectedBytes=0;[long]$inspectionLimit=64GB;if($Profile -eq 'Floppy'){$inspectionLimit=8GB}
             for($i=0;$i -lt $Archive.Entries.Count;$i++){
                 $entry=$Archive.Entries[$i]
-                if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [IO.Path]::GetExtension($entry.FullName) -notin $InspectExtensions){continue}
-                if([IO.Path]::GetExtension($entry.FullName) -in '.m3u','.m3u8','.cue' -and $entry.Length -gt 1MB){throw 'Inspected conversion descriptor exceeds its supported text size limit.'}
+                if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')){continue}
+                $extension=[IO.Path]::GetExtension($entry.FullName)
+                # Match media exactly as the planner does. Keep conservative descriptor checks.
+                if($extension -in '.m3u','.m3u8','.cue'){
+                    if($extension -notin $InspectExtensions){continue}
+                    if($entry.Length -gt 1MB){throw 'Inspected conversion descriptor exceeds its supported text size limit.'}
+                }elseif(-not $literalExtensions.Contains($extension)){continue}
                 if($entry.Length -gt 64MB -or $entry.Length -gt $inspectionLimit-$inspectedBytes){throw 'Inspected disk image exceeds its supported size limit.'}
                 $inspectedBytes+=$entry.Length;[void]$inspection.Add($i)
             }
@@ -261,6 +270,7 @@ function Invoke-ArchiveSandbox {
             $request.Add(('{0}|{1:X8}|{2}' -f $entry.Length,$checksums[$request.Count-3],$kind))
         }
         [IO.File]::WriteAllLines((Join-Path $job.WorkPath 'request.txt'),$request,[Text.Encoding]::ASCII)
+        if($CancellationCheck){$null=& $CancellationCheck}
         $job.Start([string]$inherited)
         $stdout=New-Object OptiMiyoo.NativeTextCapture($job.StandardOutput,1048576)
         $stderr=New-Object OptiMiyoo.NativeTextCapture($job.StandardError,1048576)
@@ -275,6 +285,8 @@ function Invoke-ArchiveSandbox {
             while($null -ne $stderr.NextLine()) {}
             if($clock.Elapsed.TotalMinutes -gt 30) {throw 'Archive sandbox exceeded its 30-minute time limit.'}
             if($stdout.LimitExceeded -or $stderr.LimitExceeded) {throw 'Archive sandbox diagnostic limit exceeded.'}
+            # A quiet worker may never emit a progress line while the user is waiting.
+            if($CancellationCheck){$null=& $CancellationCheck}
         }
         if(-not $stdout.Wait(5000) -or -not $stderr.Wait(5000) -or $stdout.Failure -or $stderr.Failure -or $stdout.LimitExceeded -or $stderr.LimitExceeded) {throw 'Archive sandbox diagnostic capture failed.'}
         # The native timer can record expiry before a naturally successful exit.
@@ -298,6 +310,7 @@ function Invoke-ArchiveSandbox {
                     $entry=$Archive.Entries[$index]
                     if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or $entry.Length -ne $length) {throw 'Archive sandbox returned mismatched entry metadata.'}
                     $rows.Add($index,[pscustomobject]@{Length=$length;Hash=$hash})
+                    if($CancellationCheck -and $rows.Count % 128 -eq 0){$null=& $CancellationCheck}
                 }
                 if(-not $done) {throw 'Archive sandbox result was incomplete.'}
             } finally {$reader.Dispose()}
@@ -328,10 +341,12 @@ function Invoke-ArchiveSandbox {
         $archiveCommand=$PSCmdlet
         $payloadHashCallback={param([long]$done,[long]$total)
             if($archiveCommand.Stopping){throw [Management.Automation.PipelineStoppedException]::new()}
+            if($CancellationCheck -and $done -lt $total){$null=& $CancellationCheck}
         }.GetNewClosure()
         $payloadHashAction=[Action[long,long]]$payloadHashCallback
         $manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$readBytes=$null
         foreach($index in $rows.Keys) {
+            if($CancellationCheck -and $manifest.Count % 128 -eq 0){$null=& $CancellationCheck}
             $entry=$Archive.Entries[$index];$row=$rows[$index]
             if($Operation -ne 'Hash' -or $inspection.Contains($index)) {
                 $payload=Join-Path $job.WorkPath ('payload-{0:D5}.bin' -f $index)

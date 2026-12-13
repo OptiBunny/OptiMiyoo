@@ -252,6 +252,11 @@ These files can also contain private data; they are not part of a bug report by 
 
 ## Copy to your Miyoo
 
+Wait for **Batch results** and check the published count. A successful playlist
+batch shows the system's ROM folder after verification. If nothing was published,
+there is nothing new to copy. If any games were skipped or failed, check the
+report before copying files. Older outputs may still be in `DST`.
+
 Copy this batch's `DST` contents, including `.hidden` when present, to that system's
 [ROM folder](#systems-and-rom-folders) on your SD card. For playlists, use
 [SD setup](#sd-setup) if you have not already enabled the supported file types.

@@ -370,6 +370,13 @@ function Get-ApplicationBatchResultLines {
     'Published: {0} | Skipped: {1} | Failed: {2}' -f $Result.Written,$skipped,$Result.Failed
     if(-not $Result.Written){'No files were published.'}
     if($Result.Failed){'Some outputs could not be published. Review the details below.'}
+    # Only the parent knows which prepared files reached DST.
+    if($Result.Written -gt 0 -and -not ($Result.Cancelled -or $Result.Failed -or $skipped -or $Result.RemovalFailures) -and
+       $Result.PSObject.Properties['Operation'] -and $Result.Operation -eq 'Playlist'){
+        $system=ConvertTo-SafeExternalLine ([string]$Result.Results[0].System).ToUpperInvariant()
+        "Copy this batch's files from DST to Roms/$system on your SD card."
+        'Include .hidden if present, then refresh the game list in Onion.'
+    }
     ''
     'Source policy: '+(ConvertTo-SafeExternalLine ([string]$Result.SourcePolicy).ToUpperInvariant())
     'Originals in this batch: {0} removed | {1} kept | {2} removal failures' -f $Result.Removed,$Result.Kept,$Result.RemovalFailures

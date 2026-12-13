@@ -201,6 +201,9 @@ initial blank or recognized metadata line that fits in the core's 255-byte
 read. The core ignores that physical line, so subsequent commands retain their
 original boundaries. A BOM on a command can hide a track reference. The guard
 refuses other marked layouts and avoids relying on a same-stem image fallback.
+For longer lines the reader checks UTF-8 byte boundaries for split filenames,
+split track commands and continuations that could introduce a new command,
+including inside a comment. That check uses byte offsets without rewriting names.
 The PS reader checks the original prefix in
 one owned read-only file stream or bounded sandbox-returned ZIP byte stream,
 then rewinds that same stream for strict decoding. It does not infer encoding
@@ -401,8 +404,11 @@ private output bytes, enumerating folder members, and at archive verification
 checkpoints. The batch caller owns the private-container claims and ancestor
 leases before sealing starts, so its cleanup does not depend on receiving the
 sealing function's return value. Cancellation releases unpublished staging and
-keeps the affected originals and prior output. Archive checks follow worker
-progress; this does not promise a fixed response time from a silent worker.
+keeps the affected originals and prior output. During trusted ZIP planning and
+sealing, the parent checks for cancellation before launch and between timed
+waits even when there is no progress output. It also checks during report
+processing and inspected payload hashes. A blocking I/O call can still delay
+the response. Workers cannot supply the host cancellation callback.
 Installation and rollback retain their uninterrupted transaction boundaries,
 and ordinary I/O failures remain failures even when cancellation is also requested.
 
@@ -474,8 +480,8 @@ a context does not release a borrowed inventory guard. Installed cleanup and
 conversion callers also own their output-verification lease lists before calling
 the helper. Conversion batch cleanup holds that ownership across its save return;
 a standalone save releases its local list on failure before ownership transfer.
-Final source protection also polls cancellation during descriptor inventory,
-verification, and retained-reference parsing. Cancellation releases that context
+Final source protection also polls cancellation while hashing installed outputs
+and originals, inventorying descriptors and parsing retained references. Cancellation releases that context
 and keeps remaining originals; ordinary I/O failures remain failures. These
 checkpoints are outside publication and connected source-removal transactions.
 
@@ -553,8 +559,16 @@ buffered close both fail, the diagnostic retains the write cause and reports
 completed updates and incomplete backup paths without labelling them verified.
 Recovery paths retain their native characters until the host visibly escapes
 controls, so advice never silently drops characters from a recovery destination.
+Interactive menu failures allow paging through the diagnostic before exit.
+A display error must preserve the original diagnostic for the primary screen.
 
 ### Terminal output and diagnostics
+
+Windows PowerShell can expand square brackets in an install path when it
+loads a script. Before invoking the entry point, the BAT checks installation
+paths containing `[`. A malformed pattern or a matching path stops startup.
+This includes matching folders that do not contain another app. The check
+does not expand a collection argument or apply to direct script invocation.
 
 The Windows Terminal handoff escapes install, entry-point, and storage paths
 as PowerShell string literals, including paths with typographic apostrophes.

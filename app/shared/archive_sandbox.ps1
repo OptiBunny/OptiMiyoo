@@ -381,7 +381,8 @@ function Invoke-ArchiveSandbox {
                         $targetParentLease=Open-SourcePolicyDirectoryLease ([IO.Path]::GetDirectoryName($target));$output=$null
                         try {
                             $output=[IO.File]::Open($target,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-                            $buffer=New-Object byte[] 1048576;$copied=0L;$copyClock=[Diagnostics.Stopwatch]::StartNew()
+                            $buffer=[byte[]]::new([int][Math]::Max(1L,[Math]::Min(1048576L,[long]$row.Length)))
+                            $copied=0L;$copyClock=[Diagnostics.Stopwatch]::StartNew()
                             while(($count=$payloadLease.Stream.Read($buffer,0,$buffer.Length)) -gt 0) {
                                 $output.Write($buffer,0,$count);$copied+=$count
                                 if($Progress -and $copyClock.ElapsedMilliseconds -ge 250){& $Progress $index $Archive.Entries.Count $copied $row.Length | Out-Null;$copyClock.Restart()}

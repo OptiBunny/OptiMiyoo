@@ -129,7 +129,7 @@ function Assert-ArchiveSandboxMemberBudget($Archive) {
     foreach($entry in $Archive.Entries) {
         $name=[string]$entry.FullName
         if($name.Length -gt 4096){throw 'ZIP entry name exceeds the safe path-length limit.'}
-        $directory=$name.EndsWith('/') -or $name.EndsWith('\')
+        $directory=$name.EndsWith('/',[StringComparison]::Ordinal) -or $name.EndsWith('\',[StringComparison]::Ordinal)
         $end=$name.Length;if($directory){$end--}
         $components=1
         for($separator=$name.IndexOfAny($separators);$separator -ge 0 -and $separator -lt $end;$separator=$name.IndexOfAny($separators,$separator+1)) {
@@ -154,7 +154,7 @@ function Assert-ArchiveSandboxMemberNames($Archive,[switch]$RequireConsistentDir
     $directories=New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach($entry in $Archive.Entries) {
         $name=[string]$entry.FullName
-        $directory=$name.EndsWith('/') -or $name.EndsWith('\')
+        $directory=$name.EndsWith('/',[StringComparison]::Ordinal) -or $name.EndsWith('\',[StringComparison]::Ordinal)
         $normalized=$name.Replace('\','/')
         if($directory){$normalized=$normalized.Substring(0,$normalized.Length-1)}
         $parts=$normalized.Split('/')
@@ -197,7 +197,7 @@ function Assert-ArchiveSandboxOutputPaths($Archive,[string]$Operation,[string]$D
     # Include explicit empty directories, which do not appear in payload hashes.
     # Check the whole archive before creating any extraction output.
     foreach($entry in $Archive.Entries) {
-        $directory=$entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')
+        $directory=$entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)
         $relative=$entry.FullName.Replace('\','/').TrimEnd('/').Replace('/',[IO.Path]::DirectorySeparatorChar)
         $target=[IO.Path]::GetFullPath((Join-Path $full $relative))
         if([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or -not $target.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){throw 'ZIP entry leaves its extraction folder.'}
@@ -236,7 +236,7 @@ function Invoke-ArchiveSandbox {
             [long]$inspectedBytes=0;[long]$inspectionLimit=64GB;if($Profile -eq 'Floppy'){$inspectionLimit=8GB}
             for($i=0;$i -lt $Archive.Entries.Count;$i++){
                 $entry=$Archive.Entries[$i]
-                if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')){continue}
+                if($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)){continue}
                 $extension=[IO.Path]::GetExtension($entry.FullName)
                 # Match media exactly as the planner does. Keep conservative descriptor checks.
                 if($extension -in '.m3u','.m3u8','.cue'){
@@ -265,7 +265,7 @@ function Invoke-ArchiveSandbox {
         $workerOperation=$Operation.ToLowerInvariant();if($Operation -eq 'File'){$workerOperation='extract'}
         $request.Add('OptiMiyooArchive1');$request.Add($workerOperation);$request.Add([string]$EntryIndex)
         foreach($entry in $Archive.Entries) {
-            $directory=$entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')
+            $directory=$entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)
             $kind='F';if($directory){$kind='D'}elseif($inspection.Contains($request.Count-3)){$kind='I'}
             $request.Add(('{0}|{1:X8}|{2}' -f $entry.Length,$checksums[$request.Count-3],$kind))
         }
@@ -308,14 +308,14 @@ function Invoke-ArchiveSandbox {
                     $index=[int]$Matches[1];$length=[long]$Matches[2];$hash=$Matches[3]
                     if($index -ge $Archive.Entries.Count -or ($EntryIndex -ge 0 -and $index -ne $EntryIndex) -or $rows.ContainsKey($index)) {throw 'Archive sandbox returned an unexpected entry.'}
                     $entry=$Archive.Entries[$index]
-                    if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or $entry.Length -ne $length) {throw 'Archive sandbox returned mismatched entry metadata.'}
+                    if($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal) -or $entry.Length -ne $length) {throw 'Archive sandbox returned mismatched entry metadata.'}
                     $rows.Add($index,[pscustomobject]@{Length=$length;Hash=$hash})
                     if($CancellationCheck -and $rows.Count % 128 -eq 0){$null=& $CancellationCheck}
                 }
                 if(-not $done) {throw 'Archive sandbox result was incomplete.'}
             } finally {$reader.Dispose()}
         } finally {$reportLease.Dispose()}
-        $expected=@($Archive.Entries | Where-Object {-not $_.FullName.EndsWith('/') -and -not $_.FullName.EndsWith('\')}).Count
+        $expected=@($Archive.Entries | Where-Object {-not $_.FullName.EndsWith('/',[StringComparison]::Ordinal) -and -not $_.FullName.EndsWith('\',[StringComparison]::Ordinal)}).Count
         if($EntryIndex -ge 0) {$expected=1}
         if($rows.Count -ne $expected) {throw 'Archive sandbox did not verify all requested payloads.'}
         if($Operation -eq 'Extract') {
@@ -329,7 +329,7 @@ function Invoke-ArchiveSandbox {
                 $target=[IO.Path]::GetFullPath((Join-Path $Destination $relative))
                 if([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or -not $target.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {throw 'ZIP entry leaves its extraction folder.'}
                 Assert-PlainOutputParents $target $Destination
-                if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {[void][IO.Directory]::CreateDirectory($target)}
+                if($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)) {[void][IO.Directory]::CreateDirectory($target)}
             }
         }
         if($Operation -eq 'File') {

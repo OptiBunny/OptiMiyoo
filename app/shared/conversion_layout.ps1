@@ -174,7 +174,7 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
                         # Never turn navigation or a failed host callback into a bad ZIP.
                         $checking=$true; & $CancellationCheck; $checking=$false
                     }
-                    if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {continue}
+                    if ($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)) {continue}
                     $name=$entry.FullName.Replace('\','/');Assert-ConversionRelativeName $name
                     $convert=$mediaExtensions.Contains([IO.Path]::GetExtension($name))
                     if ($convert) {$hasMedia=$true}
@@ -508,7 +508,7 @@ function Assert-ConversionGroupOwnership($Group,[string]$DestinationRoot,$Descri
             $archive=Open-ArchiveWithBudget -Path $existing.FullName -Profile Floppy
             try {foreach ($entry in $archive.Entries) {
                 $name=$entry.FullName.Replace('\','/')
-                if ($name.EndsWith('/')) {
+                if ($name.EndsWith('/',[StringComparison]::Ordinal)) {
                     if (-not $directories.Contains($name.TrimEnd('/'))) {throw 'Existing ZIP contains unrelated folders; it was kept.'}
                 } elseif (-not $names.Contains($name)) {throw 'Existing ZIP contains unrelated files; it was kept.'}
             }} finally {$archive.Dispose()}

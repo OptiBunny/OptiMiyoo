@@ -352,7 +352,7 @@ function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[stri
     $inspected=0
     foreach ($entry in $Archive.Entries) {
         if($CancellationCheck -and $inspected++ % 128 -eq 0){& $CancellationCheck}
-        $directory=$entry.FullName.EndsWith('/')
+        $directory=$entry.FullName.EndsWith('/',[StringComparison]::Ordinal)
         if ($directory -and $entry.Length -ne 0) {throw 'A ZIP directory entry contains data. Archive is malformed; source kept.'}
         $name=$entry.FullName.TrimEnd('/')
         Assert-RelativeName $name
@@ -394,7 +394,7 @@ function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[stri
             }
             $relative=$track; if ($parent) {$relative=$parent+'/'+$track}
             $trackEntry=$Archive.GetEntry($relative)
-            if ($null -eq $trackEntry -or $trackEntry.FullName.EndsWith('/')) {throw ('Missing CUE track or spelling/case mismatch: '+$relative)}
+            if ($null -eq $trackEntry -or $trackEntry.FullName.EndsWith('/',[StringComparison]::Ordinal)) {throw ('Missing CUE track or spelling/case mismatch: '+$relative)}
             if ($trackEntry.Length -eq 0) {throw ('Empty CUE track: '+$relative)}
             [void]$tracks.Add($relative)
         }
@@ -426,7 +426,7 @@ function Assert-ZipExtractionNames([IO.Compression.ZipArchive]$Archive) {
     $directories=New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $Archive.Entries) {
         $parent=$entry.FullName
-        if ($parent.EndsWith('/')) {$parent=$parent.TrimEnd('/')}
+        if ($parent.EndsWith('/',[StringComparison]::Ordinal)) {$parent=$parent.TrimEnd('/')}
         else {
             $separator=$parent.LastIndexOf([char]'/')
             if ($separator -lt 0) {continue}
@@ -1011,7 +1011,7 @@ function Get-GameMediaNames($Job,[ValidateSet('Auto','Zip','Loose','Folders')][s
                 Assert-ZipMemberUtf8Names -Path $Job.Zip -Archive $archive -MemberNames $diskNames
             }
             if ($effectiveStorage -in 'Loose','Folders') {Assert-ZipExtractionNames $archive}
-            $contentNames=@($archive.Entries | Where-Object {-not $_.FullName.EndsWith('/')} | ForEach-Object {$_.FullName})
+            $contentNames=@($archive.Entries | Where-Object {-not $_.FullName.EndsWith('/',[StringComparison]::Ordinal)} | ForEach-Object {$_.FullName})
             if ($diskNames.Count -gt 1 -and $effectiveStorage -in 'Auto','Zip' -and $Job.System -in 'COMMODORE','VIC20') {
                 # Keep the existing planner diagnostics for incompatible member names.
                 $priorViceError=@($diskNames | Where-Object {
@@ -1022,7 +1022,7 @@ function Get-GameMediaNames($Job,[ValidateSet('Auto','Zip','Loose','Folders')][s
                     [void]$directories.Add('')
                     $firstParentReady=$false
                     foreach ($entry in $archive.Entries) {
-                        if ($entry.FullName.EndsWith('/')) {
+                        if ($entry.FullName.EndsWith('/',[StringComparison]::Ordinal)) {
                             # VICE's directory-record handler creates ancestors recursively.
                             $directory=$entry.FullName.TrimEnd('/')
                             while ($directory) {
@@ -2040,7 +2040,7 @@ function Assert-PlaylistOutputOwnership($Plan,[string[]]$ExpectedNames,$Referenc
                 if ($oldArchive) {
                     $expectedNameSet=[Collections.Generic.HashSet[string]]::new($expected,[StringComparer]::OrdinalIgnoreCase)
                     foreach ($entry in $oldArchive.Entries) {
-                        if ($entry.FullName.EndsWith('/')) {continue}
+                        if ($entry.FullName.EndsWith('/',[StringComparison]::Ordinal)) {continue}
                         if ([IO.Path]::GetExtension($entry.FullName) -in '.m3u','.m3u8' -or -not $expectedNameSet.Contains($entry.FullName)) {
                             throw 'Existing hidden ZIP may contain another game or unowned files. Use a clean/separate DST; output left alone.'
                         }
@@ -2440,7 +2440,7 @@ try {
                 Assert-ArchiveBudget -Stream $sourceLock -Profile Media
                 $archive=New-Object IO.Compression.ZipArchive($sourceLock,[IO.Compression.ZipArchiveMode]::Read,$true)
                 $diskNames=@(Get-ZipDisks $archive $job.Zip $profile.Folder)
-                $contentNames=@($archive.Entries | Where-Object {-not $_.FullName.EndsWith('/')} | ForEach-Object {$_.FullName})
+                $contentNames=@($archive.Entries | Where-Object {-not $_.FullName.EndsWith('/',[StringComparison]::Ordinal)} | ForEach-Object {$_.FullName})
             } else {
                 $media=Get-GameMediaNames $job $Storage $SingleStorage
                 $diskNames=@($media.DiskNames)

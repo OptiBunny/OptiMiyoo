@@ -310,13 +310,17 @@ function Write-ApplicationVerifiedReport([string]$Root,$Result,[switch]$PassThru
                 $stream=[IO.File]::Open($paths[$kind],[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
                 $writer=New-Object IO.StreamWriter($stream,(New-Object Text.UTF8Encoding($true)))
                 if ($kind -eq 'Csv') {
-                    $fields=@('System','Source','Playlist',@{Name='MediaFiles';Expression={$_.DiskImages}},
-                        'Result','Original','RemovedFiles','KeptFiles','RemovalFailures','Detail')
+                    # One ordered export list also supplies the header for an empty batch.
+                    $fields=[ordered]@{
+                        System='System';Source='Source';Playlist='Playlist';MediaFiles='DiskImages'
+                        Result='Result';Original='Original';RemovedFiles='RemovedFiles';KeptFiles='KeptFiles'
+                        RemovalFailures='RemovalFailures';Detail='Detail'
+                    }
                     if ($Result.Results.Count) {
-                        $Result.Results | Select-Object -Property $fields | ConvertTo-SafeReportRow | ConvertTo-Csv -NoTypeInformation |
+                        $Result.Results | ConvertTo-SafeReportRow -Columns $fields | ConvertTo-Csv -NoTypeInformation |
                             ForEach-Object {$writer.WriteLine($_)}
                     } else {
-                        $header=[pscustomobject]@{} | Select-Object -Property $fields | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1
+                        $header=[pscustomobject]$fields | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1
                         $writer.WriteLine($header)
                     }
                 } else {

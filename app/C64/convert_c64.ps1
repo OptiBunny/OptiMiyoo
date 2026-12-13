@@ -61,8 +61,7 @@ function Format-Duration([double]$Seconds) {
 function Show-Progress {
     param([string]$Stage,[string]$Detail,[int]$StagePercent=-1,[switch]$Force)
     # Only byte measurements or a completed stage are shown as a percentage.
-    Show-Stage $Stage $Detail $StagePercent
-    if ($Force) {Draw-DisplayPanel -Force}
+    Show-Stage $Stage $Detail $StagePercent -Force:$Force
 }
 
 function Write-Log([string]$Message) {

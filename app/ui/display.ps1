@@ -1991,7 +1991,7 @@ function Draw-DisplayPanel([switch]$Force) {
     try {[Console]::CursorVisible=$false} catch {}
     Write-TerminalPanel $lines.ToArray()
 }
-function Show-Stage([string]$Stage,[string]$Detail,[double]$MeasuredPercent=-1) {
+function Show-Stage([string]$Stage,[string]$Detail,[double]$MeasuredPercent=-1,[switch]$Force) {
     Complete-PreparationProgress
     $script:UiStage=$Stage; $script:UiDetail=$Detail; $script:UiPercent=$MeasuredPercent
     $script:UiMood='work'; $script:UiSay='Processing the current game.'
@@ -2007,7 +2007,7 @@ function Show-Stage([string]$Stage,[string]$Detail,[double]$MeasuredPercent=-1) 
     }
     # Fast batches may change stage many times in one frame. Keep the panel
     # present and coalesce these updates at the regular refresh rate.
-    Draw-DisplayPanel
+    Draw-DisplayPanel -Force:$Force
 }
 function Show-SourceCleanupProgress([string]$Stage,[string]$Detail,[long]$CompletedBytes=0,[long]$TotalBytes=0) {
     Complete-PreparationProgress

@@ -676,12 +676,18 @@ function Resolve-ApplicationSdInput([string]$Text,[switch]$Literal) {
     }
     try {Assert-ApplicationRootIdentity -Path $candidate;$choice.Path=[IO.Path]::GetFullPath($candidate)}
     catch {$choice.Error='Check the SD path / B/Esc: Back / Q: Exit'}
-    # Some Windows PowerShell runtimes trim Unicode whitespace in GetFullPath.
-    # Refuse that normalization rather than silently selecting a sibling folder.
-    $trailingWhitespace=[regex]::Match($candidate,'\s+$').Value
-    if($choice.Path -and $trailingWhitespace -and -not $choice.Path.EndsWith($trailingWhitespace,[StringComparison]::Ordinal)){
-        $choice.Path=$null
-        $choice.Error='Windows cannot preserve this path ending. Use another path / B/Esc: Back / Q: Exit'
+    # A final separator can hide whitespace loss until the folder is reopened
+    # without it. If validation refused the path, diagnose the bare spelling
+    # without ever returning that normalized path as a selection.
+    $bare=$candidate.TrimEnd('\','/')
+    $trailingWhitespace=[regex]::Match($bare,'\s+$').Value
+    if($trailingWhitespace){
+        if($choice.Path){$endingCheck=$choice.Path.TrimEnd('\','/')}
+        else{try{$endingCheck=[IO.Path]::GetFullPath($bare)}catch{return $choice}}
+        if(-not $endingCheck.EndsWith($trailingWhitespace,[StringComparison]::Ordinal)){
+            $choice.Path=$null
+            $choice.Error='Windows cannot preserve this path ending. Use another path / B/Esc: Back / Q: Exit'
+        }
     }
     return $choice
 }

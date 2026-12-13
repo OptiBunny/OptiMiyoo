@@ -271,12 +271,12 @@ function Get-SourceFiles([string]$Directory,[scriptblock]$CancellationCheck=$nul
     }
 }
 function Get-StreamHash([IO.Stream]$Stream,[string]$Name='Disk data') {
-    $sha=[Security.Cryptography.SHA256]::Create()
-    $buffer=New-Object byte[] 1048576
     [long]$total=0; [long]$length=$Stream.Length-$Stream.Position
+    $buffer=[byte[]]::new([Math]::Max(1L,[Math]::Min(1048576L,$length)))
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    Show-Stage 'Verifying SHA-256' $Name 0
+    $sha=[Security.Cryptography.SHA256]::Create()
     try {
+        Show-Stage 'Verifying SHA-256' $Name 0
         while (($n=$Stream.Read($buffer,0,$buffer.Length)) -gt 0) {
             [void]$sha.TransformBlock($buffer,0,$n,$buffer,0); $total+=$n
             if ($watch.ElapsedMilliseconds -ge 125) {
@@ -284,7 +284,7 @@ function Get-StreamHash([IO.Stream]$Stream,[string]$Name='Disk data') {
                 $watch.Restart()
             }
         }
-        [void]$sha.TransformFinalBlock((New-Object byte[] 0),0,0)
+        [void]$sha.TransformFinalBlock($buffer,0,0)
         if ($total -ne $length) {throw "Hash read was incomplete: $Name"}
         Show-Stage 'Verifying SHA-256' $Name 100
         return [BitConverter]::ToString($sha.Hash).Replace('-','')
@@ -299,13 +299,16 @@ function Get-VerifiedHash([string]$LiteralPath) {
     finally {$stream.Dispose()}
 }
 function Copy-Stream([IO.Stream]$InputStream,[IO.Stream]$OutputStream,[long]$Length,[string]$Name) {
-    $buffer=New-Object byte[] 1048576
-    $sha=[Security.Cryptography.SHA256]::Create()
+    # Keep one byte of headroom for small files so an oversized first
+    # read still fails before any of that chunk reaches the output.
+    $capacity=if ($Length -ge 1MB) {1MB} else {[Math]::Max(0L,$Length)+1}
+    $buffer=[byte[]]::new($capacity)
     [long]$total=0; $watch=[Diagnostics.Stopwatch]::StartNew()
     $action='Copying disk data'; if ($OutputStream -eq [IO.Stream]::Null) {$action='Reading archive contents'}
-    Write-Event 'FILE' ('{0} / {1:N2} MiB / {2}' -f $Name,($Length/1MB),$action)
-    Show-Stage $action $Name 0
+    $sha=[Security.Cryptography.SHA256]::Create()
     try {
+        Write-Event 'FILE' ('{0} / {1:N2} MiB / {2}' -f $Name,($Length/1MB),$action)
+        Show-Stage $action $Name 0
         while (($n=$InputStream.Read($buffer,0,$buffer.Length)) -gt 0) {
             if ($n -gt $Length-$total) {throw "Stream exceeds its declared size: $Name"}
             $OutputStream.Write($buffer,0,$n)
@@ -316,7 +319,7 @@ function Copy-Stream([IO.Stream]$InputStream,[IO.Stream]$OutputStream,[long]$Len
                 $watch.Restart()
             }
         }
-        [void]$sha.TransformFinalBlock((New-Object byte[] 0),0,0)
+        [void]$sha.TransformFinalBlock($buffer,0,0)
         if ($total -ne $Length) { throw "Incomplete stream: $Name" }
         Show-Stage $action $Name 100
         return [BitConverter]::ToString($sha.Hash).Replace('-','')

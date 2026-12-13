@@ -203,13 +203,13 @@ function Get-ApplicationBrokerTree([string]$Root,[string]$CopyTo,[switch]$Requir
                         if($null -ne $ExpectedFiles -and (-not $ExpectedFiles.ContainsKey($relative) -or $ExpectedFiles[$relative].Length -ne $lease.Stream.Length)){throw 'Staged snapshot has unexpected file names or lengths.'}
                         if($MetadataOnly){$files[$relative]=[pscustomobject]@{Hash='';Length=$lease.Stream.Length;Links=$links;LastWriteTimeUtc=$entry.LastWriteTimeUtc};$bytes+=$lease.Stream.Length;continue}
                         if($CopyTo){$target=Join-Path $CopyTo $relative.Replace('/',[IO.Path]::DirectorySeparatorChar);$output=[IO.File]::Open($target,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)}
-                        $sha=[Security.Cryptography.SHA256]::Create();if($null -eq $buffer){$buffer=New-Object byte[] 1048576};$length=0L
+                        $sha=[Security.Cryptography.SHA256]::Create();if($null -eq $buffer){$buffer=[byte[]]::new(1MB)};$length=0L
                         while($true){
                             if($CancellationCheck){& $CancellationCheck}
                             $count=$lease.Stream.Read($buffer,0,$buffer.Length);if($count -le 0){break}
                             if($output){$output.Write($buffer,0,$count)};[void]$sha.TransformBlock($buffer,0,$count,$null,0);$length+=$count
                         }
-                        [void]$sha.TransformFinalBlock((New-Object byte[] 0),0,0)
+                        [void]$sha.TransformFinalBlock($buffer,0,0)
                         if($length -ne $lease.Stream.Length){throw 'Broker snapshot changed while being copied.'}
                         $hash=[BitConverter]::ToString($sha.Hash).Replace('-','')
                         if($output){$output.Flush($true);$output.Dispose();$output=$null;[IO.File]::SetLastWriteTimeUtc($target,$entry.LastWriteTimeUtc)}
@@ -366,7 +366,9 @@ function Get-ApplicationBrokerFile([string]$Path,[string]$Root,[string]$CopyTo,[
         if($CancellationCheck){& $CancellationCheck}
         if($CopyTo){
             $output=[IO.File]::Open($CopyTo,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-            $sha=[Security.Cryptography.SHA256]::Create();$buffer=New-Object byte[] 1048576;$length=0L
+            $sha=[Security.Cryptography.SHA256]::Create()
+            $buffer=[byte[]]::new([Math]::Max(1L,[Math]::Min(1048576L,$lease.Stream.Length)))
+            $length=0L
             # Hash the exact bytes copied while the same native read lease is held.
             while($true){
                 if($CancellationCheck){& $CancellationCheck}
@@ -374,7 +376,7 @@ function Get-ApplicationBrokerFile([string]$Path,[string]$Root,[string]$CopyTo,[
                 if($count -le 0){break}
                 $output.Write($buffer,0,$count);[void]$sha.TransformBlock($buffer,0,$count,$buffer,0);$length+=$count
             }
-            [void]$sha.TransformFinalBlock((New-Object byte[] 0),0,0)
+            [void]$sha.TransformFinalBlock($buffer,0,0)
             if($length -ne $lease.Stream.Length){throw 'Sandbox output verification read was incomplete; originals kept.'}
             $hash=[BitConverter]::ToString($sha.Hash).Replace('-','')
             $output.Flush($true);$output.Dispose();$output=$null

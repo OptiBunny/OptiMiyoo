@@ -1,6 +1,6 @@
 ﻿# App-owned scratch stays beside the installed application. Only process-scoped
 # TEMP/TMP are changed; callers regain their exact environment on scope exit.
-function Assert-OptiPortableDirectory([string]$Path) {
+function Assert-OptiPortableDirectory([string]$Path,[ValidateSet('data','temp')][string]$StorageFolder) {
     $full=[IO.Path]::GetFullPath($Path)
     $drive=[IO.Path]::GetPathRoot($full)
     if ($full.StartsWith('\\',[StringComparison]::Ordinal) -or $drive -notmatch '^[A-Za-z]:\\$') {
@@ -19,6 +19,10 @@ function Assert-OptiPortableDirectory([string]$Path) {
     for ($index=$chain.Count-1;$index -ge 0;$index--) {
         $attributes=[IO.File]::GetAttributes($chain[$index])
         if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or -not ($attributes -band [IO.FileAttributes]::Directory)) {
+            if ($StorageFolder -and $index -eq 0 -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $required='data';if ($StorageFolder -eq 'temp') {$required='data\temp'}
+                throw ("OptiMiyoo needs a folder at '"+$required+"'. A file already uses that name. Keep the file and extract OptiMiyoo into a new empty folder.")
+            }
             throw 'OptiMiyoo and its data folder must use ordinary folders, not linked paths.'
         }
     }
@@ -46,7 +50,7 @@ function Open-OptiPortableTempScope([Parameter(Mandatory=$true)][string]$Applica
             $folder=Join-Path $parent $name
             $entries=@([IO.Directory]::EnumerateFileSystemEntries($parent,$name))
             if ($entries.Count -eq 0) {[void][IO.Directory]::CreateDirectory($folder)}
-            $null=Assert-OptiPortableDirectory $folder
+            $null=Assert-OptiPortableDirectory $folder -StorageFolder $name
         }
         # CreateNew cannot replace a user's file. DeleteOnClose removes only
         # this invocation's probe, even when a later bootstrap step fails.

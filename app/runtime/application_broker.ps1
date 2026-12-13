@@ -16,7 +16,11 @@ function Assert-PlainOutputParents([string]$Path,[string]$Root) {
     $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd('\','/')
     $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
     while($parent -and $parent.Length -ge $rootFull.Length){
-        if(Test-Path -LiteralPath $parent){$item=Get-Item -LiteralPath $parent -Force;if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Broker path parent is a link or is not a directory.'}}
+        # Recheck each ancestor. Only a missing output parent is allowed.
+        $attributes=$null
+        try{$attributes=[IO.File]::GetAttributes($parent)}
+        catch [IO.FileNotFoundException]{}catch [IO.DirectoryNotFoundException]{}
+        if($null -ne $attributes -and (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint))){throw 'Broker path parent is a link or is not a directory.'}
         if($parent.Equals($rootFull,[StringComparison]::OrdinalIgnoreCase)){break}
         $parent=[IO.Path]::GetDirectoryName($parent)
     }
@@ -143,7 +147,7 @@ namespace OptiMiyoo {
 function Assert-ApplicationBrokerRelative([string]$Name) {
     if ([string]::IsNullOrWhiteSpace($Name) -or $Name.Length -gt 4096 -or [IO.Path]::IsPathRooted($Name) -or $Name.Contains('\') -or $Name.IndexOfAny([char[]]":`r`n`0") -ge 0) {throw 'Invalid broker relative path.'}
     foreach($part in $Name.Split('/')) {
-        if($part -in '', '.', '..' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '^(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)') {throw 'Invalid broker relative path component.'}
+        if($part -in '', '.', '..' -or $part.EndsWith('.',[StringComparison]::Ordinal) -or $part.EndsWith(' ',[StringComparison]::Ordinal) -or $part -match '^(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)') {throw 'Invalid broker relative path component.'}
     }
 }
 
@@ -199,13 +203,13 @@ function Get-ApplicationBrokerTree([string]$Root,[string]$CopyTo,[switch]$Requir
                         if($null -ne $ExpectedFiles -and (-not $ExpectedFiles.ContainsKey($relative) -or $ExpectedFiles[$relative].Length -ne $lease.Stream.Length)){throw 'Staged snapshot has unexpected file names or lengths.'}
                         if($MetadataOnly){$files[$relative]=[pscustomobject]@{Hash='';Length=$lease.Stream.Length;Links=$links;LastWriteTimeUtc=$entry.LastWriteTimeUtc};$bytes+=$lease.Stream.Length;continue}
                         if($CopyTo){$target=Join-Path $CopyTo $relative.Replace('/',[IO.Path]::DirectorySeparatorChar);$output=[IO.File]::Open($target,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)}
-                        $sha=[Security.Cryptography.SHA256]::Create();if($null -eq $buffer){$buffer=New-Object byte[] 1048576};$length=0L
+                        $sha=[Security.Cryptography.SHA256]::Create();if($null -eq $buffer){$buffer=[byte[]]::new(1MB)};$length=0L
                         while($true){
                             if($CancellationCheck){& $CancellationCheck}
                             $count=$lease.Stream.Read($buffer,0,$buffer.Length);if($count -le 0){break}
                             if($output){$output.Write($buffer,0,$count)};[void]$sha.TransformBlock($buffer,0,$count,$null,0);$length+=$count
                         }
-                        [void]$sha.TransformFinalBlock((New-Object byte[] 0),0,0)
+                        [void]$sha.TransformFinalBlock($buffer,0,0)
                         if($length -ne $lease.Stream.Length){throw 'Broker snapshot changed while being copied.'}
                         $hash=[BitConverter]::ToString($sha.Hash).Replace('-','')
                         if($output){$output.Flush($true);$output.Dispose();$output=$null;[IO.File]::SetLastWriteTimeUtc($target,$entry.LastWriteTimeUtc)}
@@ -228,10 +232,12 @@ function Get-ApplicationBrokerTree([string]$Root,[string]$CopyTo,[switch]$Requir
     return [pscustomobject]@{Exists=$true;Files=$files;Directories=$directoryNames;Bytes=$bytes}
 }
 
+# PowerShell can resolve .Count or .Keys to a file with that name. Read the
+# dictionary properties through their getters on maps keyed by file names.
 function Assert-ApplicationBrokerSnapshot($Expected,$Actual,[string]$Description) {
     $expectedDirectories=@($Expected.Directories);$actualDirectories=@($Actual.Directories)
-    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.Count -ne $Actual.Files.Count -or $expectedDirectories.Count -ne $actualDirectories.Count){throw ($Description+' changed since the batch started.')}
-    foreach($name in $Expected.Files.Keys){if(-not $Actual.Files.ContainsKey($name) -or $Expected.Files[$name].Hash -cne $Actual.Files[$name].Hash -or $Expected.Files[$name].Length -ne $Actual.Files[$name].Length){throw ($Description+' changed since the batch started.')}}
+    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.get_Count() -ne $Actual.Files.get_Count() -or $expectedDirectories.Count -ne $actualDirectories.Count){throw ($Description+' changed since the batch started.')}
+    foreach($name in $Expected.Files.get_Keys()){if(-not $Actual.Files.ContainsKey($name) -or $Expected.Files[$name].Hash -cne $Actual.Files[$name].Hash -or $Expected.Files[$name].Length -ne $Actual.Files[$name].Length){throw ($Description+' changed since the batch started.')}}
     for($i=0;$i -lt $expectedDirectories.Count;$i++){
         if(-not [string]::Equals($expectedDirectories[$i],$actualDirectories[$i],[StringComparison]::Ordinal)){throw ($Description+' directory names changed since the batch started.')}
     }
@@ -240,8 +246,8 @@ function Assert-ApplicationBrokerSnapshot($Expected,$Actual,[string]$Description
 function Assert-ApplicationBrokerInventory($Expected,$Actual,[string]$Description) {
     if($null -eq $Expected -or $null -eq $Actual -or $Expected.Exists -isnot [bool] -or $Actual.Exists -isnot [bool] -or $Expected.Files -isnot [hashtable] -or $Actual.Files -isnot [hashtable] -or $null -eq $Expected.Directories -or $null -eq $Actual.Directories){throw 'Invalid broker snapshot inventory.'}
     $expectedDirectories=@($Expected.Directories);$actualDirectories=@($Actual.Directories)
-    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.Count -ne $Actual.Files.Count -or $expectedDirectories.Count -ne $actualDirectories.Count){throw ($Description+' changed since the batch started.')}
-    foreach($name in $Expected.Files.Keys){if(-not $Actual.Files.ContainsKey($name) -or $null -eq $Expected.Files[$name] -or $null -eq $Actual.Files[$name] -or $null -eq $Expected.Files[$name].Length -or $null -eq $Actual.Files[$name].Length -or $Expected.Files[$name].Length -lt 0 -or $Actual.Files[$name].Length -lt 0 -or $Expected.Files[$name].Length -ne $Actual.Files[$name].Length){throw ($Description+' changed since the batch started.')}}
+    if($Expected.Exists -ne $Actual.Exists -or $Expected.Files.get_Count() -ne $Actual.Files.get_Count() -or $expectedDirectories.Count -ne $actualDirectories.Count){throw ($Description+' changed since the batch started.')}
+    foreach($name in $Expected.Files.get_Keys()){if(-not $Actual.Files.ContainsKey($name) -or $null -eq $Expected.Files[$name] -or $null -eq $Actual.Files[$name] -or $null -eq $Expected.Files[$name].Length -or $null -eq $Actual.Files[$name].Length -or $Expected.Files[$name].Length -lt 0 -or $Actual.Files[$name].Length -lt 0 -or $Expected.Files[$name].Length -ne $Actual.Files[$name].Length){throw ($Description+' changed since the batch started.')}}
     for($i=0;$i -lt $expectedDirectories.Count;$i++){
         if(-not [string]::Equals($expectedDirectories[$i],$actualDirectories[$i],[StringComparison]::Ordinal)){throw ($Description+' directory names changed since the batch started.')}
     }
@@ -309,9 +315,9 @@ function New-ApplicationBrokerSession {
         # Inventory before any copy so the accepted snapshot fits the session's
         # bounded cleanup budget, including files and empty directories.
         $sourceInventory=Get-ApplicationBrokerTree (Join-Path $original 'SRC') -MetadataOnly -MaximumEntries 100000 -CancellationCheck $CancellationCheck
-        $sourceCount=$sourceInventory.Files.Count+$sourceInventory.Directories.Count
+        $sourceCount=$sourceInventory.Files.get_Count()+$sourceInventory.Directories.Count
         $destinationInventory=Get-ApplicationBrokerTree (Join-Path $original 'DST') -MetadataOnly -MaximumEntries ([Math]::Max(1,100000-$sourceCount)) -CancellationCheck $CancellationCheck
-        $destinationCount=$destinationInventory.Files.Count+$destinationInventory.Directories.Count
+        $destinationCount=$destinationInventory.Files.get_Count()+$destinationInventory.Directories.Count
         if($sourceCount+$destinationCount -gt 100000){throw 'SRC and DST contain more than 100,000 entries. Split this collection into smaller batches.'}
         # Reuse the inventory to reject unworkable staging paths before copying.
         foreach($snapshot in @(@{Name='SRC';Tree=$sourceInventory},@{Name='DST';Tree=$destinationInventory})) {
@@ -322,7 +328,7 @@ function New-ApplicationBrokerSession {
                 if($CancellationCheck){& $CancellationCheck}
                 Assert-OptiPathBudget -Path (Join-Path $targetRoot $relative.Replace('/',[IO.Path]::DirectorySeparatorChar)) -Directory
             }
-            foreach($relative in $snapshot.Tree.Files.Keys){
+            foreach($relative in $snapshot.Tree.Files.get_Keys()){
                 if($CancellationCheck){& $CancellationCheck}
                 $target=Join-Path $targetRoot $relative.Replace('/',[IO.Path]::DirectorySeparatorChar)
                 Assert-OptiPathBudget -Path $target
@@ -331,11 +337,11 @@ function New-ApplicationBrokerSession {
         }
         $source=Get-ApplicationBrokerTree (Join-Path $original 'SRC') (Join-Path $work 'SRC') -MaximumEntries ([Math]::Max(1,$sourceCount)) -ExpectedFiles $sourceInventory.Files -CancellationCheck $CancellationCheck
         $destination=Get-ApplicationBrokerTree (Join-Path $original 'DST') (Join-Path $work 'DST') -MaximumEntries ([Math]::Max(1,$destinationCount)) -ExpectedFiles $destinationInventory.Files -CancellationCheck $CancellationCheck
-        if($source.Files.Count+$source.Directories.Count+$destination.Files.Count+$destination.Directories.Count -gt 100000){throw 'SRC or DST grew beyond the snapshot entry limit; originals kept.'}
+        if($source.Files.get_Count()+$source.Directories.Count+$destination.Files.get_Count()+$destination.Directories.Count -gt 100000){throw 'SRC or DST grew beyond the snapshot entry limit; originals kept.'}
     } finally {$workLease.Dispose()}
     if($CancellationCheck){& $CancellationCheck}
     $id=[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')
-    $handle=[pscustomobject]@{Id=$id;OriginalRoot=$original;WorkRoot=$work;SourceSnapshot=[pscustomobject]@{FileCount=$source.Files.Count;Bytes=$source.Bytes};DestinationSnapshot=[pscustomobject]@{FileCount=$destination.Files.Count;Bytes=$destination.Bytes};ActiveBatch=$null}
+    $handle=[pscustomobject]@{Id=$id;OriginalRoot=$original;WorkRoot=$work;SourceSnapshot=[pscustomobject]@{FileCount=$source.Files.get_Count();Bytes=$source.Bytes};DestinationSnapshot=[pscustomobject]@{FileCount=$destination.Files.get_Count();Bytes=$destination.Bytes};ActiveBatch=$null}
     $registered=$false
     try {
         $script:ApplicationBrokerStates[$id]=[pscustomobject]@{Handle=$handle;Id=$id;OriginalRoot=$original;WorkRoot=$work;SourceSnapshot=$source;DestinationSnapshot=$destination;DestinationTree=$null;Batch=$null;Closed=$false}
@@ -360,7 +366,9 @@ function Get-ApplicationBrokerFile([string]$Path,[string]$Root,[string]$CopyTo,[
         if($CancellationCheck){& $CancellationCheck}
         if($CopyTo){
             $output=[IO.File]::Open($CopyTo,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-            $sha=[Security.Cryptography.SHA256]::Create();$buffer=New-Object byte[] 1048576;$length=0L
+            $sha=[Security.Cryptography.SHA256]::Create()
+            $buffer=[byte[]]::new([Math]::Max(1L,[Math]::Min(1048576L,$lease.Stream.Length)))
+            $length=0L
             # Hash the exact bytes copied while the same native read lease is held.
             while($true){
                 if($CancellationCheck){& $CancellationCheck}
@@ -368,7 +376,7 @@ function Get-ApplicationBrokerFile([string]$Path,[string]$Root,[string]$CopyTo,[
                 if($count -le 0){break}
                 $output.Write($buffer,0,$count);[void]$sha.TransformBlock($buffer,0,$count,$buffer,0);$length+=$count
             }
-            [void]$sha.TransformFinalBlock((New-Object byte[] 0),0,0)
+            [void]$sha.TransformFinalBlock($buffer,0,0)
             if($length -ne $lease.Stream.Length){throw 'Sandbox output verification read was incomplete; originals kept.'}
             $hash=[BitConverter]::ToString($sha.Hash).Replace('-','')
             $output.Flush($true);$output.Dispose();$output=$null
@@ -395,6 +403,7 @@ function Get-ApplicationBrokerArchive($Module,[string]$Path,[ValidateSet('','C64
             $profile='Floppy';$extension='.g64';if($inspectMedia -eq 'ZX'){$extension='.dsk'}
             $extensions=@($extension);if($renamedNames -and $renamedNames.Count){$extensions+=@('.m3u','.m3u8','.cue')}
             $inspection=@{InspectExtensions=$extensions;InspectPayload={param($stream,$length,$name)
+                if($cancel){$null=& $cancel}
                 if([IO.Path]::GetExtension($name) -in '.m3u','.m3u8','.cue'){
                     Assert-ConversionDescriptorStream $stream $length $name $renamedNames;return $true
                 }
@@ -405,9 +414,7 @@ function Get-ApplicationBrokerArchive($Module,[string]$Path,[ValidateSet('','C64
         $archive=Open-ArchiveWithBudget -Path $path -Profile $profile
         try {
             if($cancel){& $cancel}
-            $progress=$null
-            if($cancel){$progress={param($index,$count,$done,$total)& $cancel}.GetNewClosure()}
-            $manifest=Invoke-ArchiveSandbox -ZipPath $path -Archive $archive -Profile $profile -Operation Hash -Progress $progress @inspection
+            $manifest=Invoke-ArchiveSandbox -ZipPath $path -Archive $archive -Profile $profile -Operation Hash -CancellationCheck $cancel @inspection
             if($cancel){& $cancel}
             return $manifest
         } finally {$archive.Dispose()}
@@ -442,7 +449,7 @@ function Assert-ApplicationBrokerFileNames([hashtable]$Files,[string]$DataKind) 
     # The child is not authoritative for CUE spelling checks. Windows merges
     # differently cased parents, leaving at least one reference broken on Linux.
     $directories=New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach($name in $Files.Keys){
+    foreach($name in $Files.get_Keys()){
         $parts=$name.Split('/')
         for($i=1;$i -lt $parts.Length;$i++){
             $parent=$parts[0..($i-1)] -join '/'
@@ -454,14 +461,22 @@ function Assert-ApplicationBrokerFileNames([hashtable]$Files,[string]$DataKind) 
     }
 }
 
-function Set-ApplicationBrokerParentCaseConflicts($State,[object[]]$Jobs) {
+function Set-ApplicationBrokerParentCaseConflicts($State,[object[]]$Jobs,[scriptblock]$CancellationCheck=$null) {
     $destination=Join-Path $State.OriginalRoot 'DST'
     $existing=New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach($relative in $State.DestinationSnapshot.Directories){$existing.Add($relative,$relative)}
+    # A single game can have many writes, and a late alias can affect
+    # every earlier owner of the folder. Poll during both walks.
+    $visited=0
+    foreach($relative in $State.DestinationSnapshot.Directories){
+        if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
+        $existing.Add($relative,$relative)
+    }
     $planned=New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     foreach($job in $Jobs){
+        if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
         if($job.BlockedReason){continue}
         foreach($write in $job.Writes){
+            if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
             $relative=Get-ApplicationBrokerRelative $write.Destination $destination
             $parts=$relative.Split('/');$count=$parts.Length-1
             if($write.Folder){$count=$parts.Length}
@@ -480,7 +495,10 @@ function Set-ApplicationBrokerParentCaseConflicts($State,[object[]]$Jobs) {
                 if($directory.Conflict){$job.BlockedReason=$reason}
                 elseif($directory.Name -cne $prefix){
                     $directory.Conflict=$true
-                    foreach($owner in $directory.Jobs.Values){$owner.BlockedReason=$reason}
+                    foreach($owner in $directory.Jobs.Values){
+                        if($CancellationCheck -and $visited++ % 128 -eq 0){$null=& $CancellationCheck}
+                        $owner.BlockedReason=$reason
+                    }
                 }
             }
         }
@@ -508,11 +526,14 @@ function Assert-ApplicationBrokerOutputParentCase([string]$Parent,[string]$Root,
     }
 }
 
-function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null) {
+function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null,[scriptblock]$CancellationCheck=$null) {
     $manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$sourceRoot=Join-Path $State.OriginalRoot 'SRC'
     if($Job.Zip){
-        $archiveFiles=Get-ApplicationBrokerArchive $Module ([string]$Job.Zip)
-        foreach($name in $archiveFiles.Keys){Add-ApplicationBrokerExpectedFile $manifest $name $archiveFiles[$name]}
+        $archiveFiles=Get-ApplicationBrokerArchive $Module ([string]$Job.Zip) -CancellationCheck $CancellationCheck
+        foreach($name in $archiveFiles.get_Keys()){
+            if($CancellationCheck -and $manifest.get_Count() % 128 -eq 0){& $CancellationCheck}
+            Add-ApplicationBrokerExpectedFile $manifest $name $archiveFiles[$name]
+        }
         return $manifest
     }
     $preserveLoose=$Plan -and $Plan.PreserveLoose
@@ -531,6 +552,7 @@ function Get-ApplicationBrokerExpectedFiles($State,$Module,$Job,$Plan=$null) {
         }
     )
     foreach($source in $sources){
+        if($CancellationCheck -and $manifest.get_Count() % 128 -eq 0){& $CancellationCheck}
         $key=Get-ApplicationBrokerRelative $source.Path $sourceRoot
         if($preserveLoose -and -not [string]::Equals($source.Name,$key,[StringComparison]::Ordinal)){throw 'Auto source plan differs from the original source path.'}
         if(-not $State.SourceSnapshot.Files.ContainsKey($key)){throw 'A required source file was not present in the frozen snapshot.'}
@@ -561,14 +583,14 @@ function Assert-ApplicationBrokerJobPaths($State,[string]$Operation,$Job,[hashta
         $hostData=Join-Path (Join-Path ([IO.Path]::GetDirectoryName($write.Destination)) $hostName) 'data'
         Assert-PlannedPath $hostData -Directory:([bool]$write.Folder)
         if($write.Folder) {
-            foreach($name in $Job.Files.Keys) {
+            foreach($name in $Job.Files.get_Keys()) {
                 foreach($root in @($write.Destination,$childPath,$hostData)) {Assert-PlannedPath (Join-Path $root $name)}
             }
         }
         if($Operation -in 'C64','ZX') {
             $workerData=Join-Path (Join-Path ([IO.Path]::GetDirectoryName($childPath)) ('.ppg_'+('0'*12)+'.tmp')) 'data'
             Assert-PlannedPath $workerData -Directory:([bool]$write.Folder)
-            if($write.Folder){foreach($name in $Job.Files.Keys){Assert-PlannedPath (Join-Path $workerData $name)}}
+            if($write.Folder){foreach($name in $Job.Files.get_Keys()){Assert-PlannedPath (Join-Path $workerData $name)}}
         }
     }
     # Replacement moves the old tree too. Its members can be longer than the
@@ -598,7 +620,7 @@ function Assert-ApplicationBrokerJobPaths($State,[string]$Operation,$Job,[hashta
         $data=Join-Path $container 'data'
         Assert-PlannedPath $data -Directory:(-not [bool]$Job.Plan.PreserveZip)
         if(-not $Job.Plan.PreserveZip){
-            $stageNames=$Job.Files.Keys
+            $stageNames=$Job.Files.get_Keys()
             if($Job.Plan.PSObject.Properties['PreserveLoose'] -and $Job.Plan.PreserveLoose){$stageNames=$Job.Plan.DataWrites.StageName}
             foreach($name in $stageNames){Assert-PlannedPath (Join-Path $data $name)}
         }
@@ -614,7 +636,7 @@ function Assert-ApplicationBrokerJobPaths($State,[string]$Operation,$Job,[hashta
         }
         # ZIP extraction also writes non-media members, so include their names.
         foreach($zip in @($Job.SourceJob.Items | Where-Object {$_.Type -eq 'Zip'} | Select-Object -ExpandProperty InputPath -Unique)) {
-            foreach($name in $ArchiveFiles[$zip].Keys){Assert-PlannedPath (Join-Path $input $name)}
+            foreach($name in $ArchiveFiles[$zip].get_Keys()){Assert-PlannedPath (Join-Path $input $name)}
         }
     }
 }
@@ -641,29 +663,41 @@ function Start-ApplicationBrokerBatch {
     # its retained read lease below, before any trusted planning reads begin.
     Assert-ApplicationBrokerInventory $state.SourceSnapshot (Get-ApplicationBrokerTree $src -MetadataOnly -CancellationCheck $CancellationCheck) 'Original source tree'
     Assert-ApplicationBrokerInventory $state.DestinationSnapshot (Get-ApplicationBrokerTree $dst -MetadataOnly -CancellationCheck $CancellationCheck) 'Original output tree'
-    Assert-ApplicationBrokerSnapshot $state.SourceSnapshot (Get-ApplicationBrokerTree (Join-Path $state.WorkRoot 'SRC') -MaximumEntries ([Math]::Max(1,$state.SourceSnapshot.Files.Count+$state.SourceSnapshot.Directories.Count)) -ExpectedFiles $state.SourceSnapshot.Files -CancellationCheck $CancellationCheck) 'Staged source tree'
-    Assert-ApplicationBrokerSnapshot $state.DestinationSnapshot (Get-ApplicationBrokerTree (Join-Path $state.WorkRoot 'DST') -MaximumEntries ([Math]::Max(1,$state.DestinationSnapshot.Files.Count+$state.DestinationSnapshot.Directories.Count)) -ExpectedFiles $state.DestinationSnapshot.Files -CancellationCheck $CancellationCheck) 'Staged output tree'
+    Assert-ApplicationBrokerSnapshot $state.SourceSnapshot (Get-ApplicationBrokerTree (Join-Path $state.WorkRoot 'SRC') -MaximumEntries ([Math]::Max(1,$state.SourceSnapshot.Files.get_Count()+$state.SourceSnapshot.Directories.Count)) -ExpectedFiles $state.SourceSnapshot.Files -CancellationCheck $CancellationCheck) 'Staged source tree'
+    Assert-ApplicationBrokerSnapshot $state.DestinationSnapshot (Get-ApplicationBrokerTree (Join-Path $state.WorkRoot 'DST') -MaximumEntries ([Math]::Max(1,$state.DestinationSnapshot.Files.get_Count()+$state.DestinationSnapshot.Directories.Count)) -ExpectedFiles $state.DestinationSnapshot.Files -CancellationCheck $CancellationCheck) 'Staged output tree'
+    # Record every descriptor as the source is pinned. Reuse its resolved
+    # path and avoid a second full inventory walk without cancellation.
+    $descriptorSnapshot=$null
+    if($SourcePolicy -eq 'Remove'){$descriptorSnapshot=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)}
     $sourcePins=New-Object 'System.Collections.Generic.Dictionary[string,IDisposable]' ([StringComparer]::OrdinalIgnoreCase)
     try {
     # Bind all trusted parsing to the initial copied bytes. Rehashing before and
     # after parsing alone would permit a change-and-revert race during a ZIP or
     # CUE read, producing a plan unrelated to the source-removal baseline.
-    foreach($relative in $state.SourceSnapshot.Files.Keys){
+    foreach($relative in $state.SourceSnapshot.Files.get_Keys()){
         $path=Join-Path $src $relative
-        $sourcePins.Add([IO.Path]::GetFullPath($path),(Open-VerifiedSourcePolicyFile -Path $path -ExpectedHash $state.SourceSnapshot.Files[$relative].Hash -Root $src -ReadOnly -CancellationCheck $CancellationCheck))
+        $record=$state.SourceSnapshot.Files[$relative]
+        $sourcePins.Add([IO.Path]::GetFullPath($path),(Open-VerifiedSourcePolicyFile -Path $path -ExpectedHash $record.Hash -Root $src -ReadOnly -CancellationCheck $CancellationCheck))
+        if($null -ne $descriptorSnapshot -and [IO.Path]::GetExtension($relative) -in @('.cue','.m3u','.m3u8')){
+            $descriptorSnapshot[$path]=$record
+        }
     }
-    foreach($relative in $state.DestinationSnapshot.Files.Keys){
+    foreach($relative in $state.DestinationSnapshot.Files.get_Keys()){
         $path=Join-Path $dst $relative
         $sourcePins.Add([IO.Path]::GetFullPath($path),(Open-VerifiedSourcePolicyFile -Path $path -ExpectedHash $state.DestinationSnapshot.Files[$relative].Hash -Root $dst -ReadOnly -CancellationCheck $CancellationCheck))
     }
     if($CancellationCheck){& $CancellationCheck}
     $module=Get-ApplicationBrokerModule $Operation;$sourceModule=Get-ApplicationBrokerModule 'Playlist'
     $jobs=New-Object 'System.Collections.Generic.List[object]';$profile=$null;$archives=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    # Per-game media errors remain local. A failed host callback must stop
+    # planning before another input is read or a batch is registered.
+    $pollState=@{Failed=$false}
+    $checkMembers={try{$null=& $CancellationCheck}catch{$pollState.Failed=$true;throw}}.GetNewClosure()
     if($Operation -eq 'Playlist'){
         $profiles=Get-Content -LiteralPath (Join-Path $script:ApplicationBrokerCodeRoot 'systems.json') -Raw | ConvertFrom-Json
         $selected=@($profiles | Where-Object {$_.Folder -eq $System})
         if($selected.Count -ne 1){throw 'Unknown application system profile.'};$profile=$selected[0]
-        $raw=@(& $module {param($src,$profile) $script:DiskExtensions=@($profile.Extensions);Get-Jobs $src $profile} $src $profile)
+        $raw=@(& $module {param($src,$profile,$cancel) $script:DiskExtensions=@($profile.Extensions);Get-Jobs $src $profile -CancellationCheck $cancel} $src $profile $checkMembers)
         if($raw.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
         & $module {param($raw,$extension,$cancel)Set-PlaylistSourceNameConflicts $raw $extension $cancel} $raw $profile.Playlist $CancellationCheck
         foreach($sourceJob in $raw){
@@ -673,25 +707,25 @@ function Start-ApplicationBrokerBatch {
             $job=New-ApplicationBrokerJob $sourceJob.SourceKey $sourceJob $null
             try {
                 if($sourceJob.Error){throw $sourceJob.Error}
-                $media=& $module {param($job,$storage,$singleStorage)Get-GameMediaNames $job $storage $singleStorage} $sourceJob $Storage $SingleStorage
+                $media=& $module {param($job,$storage,$singleStorage,$cancel)Get-GameMediaNames $job $storage $singleStorage -CancellationCheck $cancel} $sourceJob $Storage $SingleStorage $checkMembers
                 if(@($media.DiskNames).Count -eq 0){$job.BlockedResult='Skipped';throw 'No supported media images for this system.'}
                 $plan=& $module {param($job,$src,$dst,$storage,$media,$singleStorage)Get-PlaylistOutputPlan $job $src $dst $storage $media $singleStorage} $sourceJob $src $dst $Storage $media $SingleStorage
                 $sourceJob.OutputPlan=$plan;$job.Plan=$plan;$job.Writes=@($plan.Writes);$job.Retired=@($plan.Retired)
-                $job.Files=Get-ApplicationBrokerExpectedFiles $state $module $sourceJob $plan
+                $job.Files=Get-ApplicationBrokerExpectedFiles $state $module $sourceJob $plan -CancellationCheck $checkMembers
                 if($plan.PreserveZip){$job.ContainerHash=$state.SourceSnapshot.Files[(Get-ApplicationBrokerRelative $sourceJob.Zip $src)].Hash}
                 $job.DiskNames=@($media.DiskNames)
                 $job.DataKind='Folder';if($plan.ZipMode){$job.DataKind='Zip'}elseif($plan.LooseFiles){$job.DataKind='Files'}
                 if($plan.HasPlaylist){$job.PlaylistText=$plan.PlaylistText}
                 $job.Conflicts=@(@($plan.Writes)+@($plan.Retired)+@($plan.VisibleCandidates) | Where-Object {Test-Path -LiteralPath $_.Destination})
-            } catch {$job.BlockedReason=$_.Exception.Message}
+            } catch {if($pollState.Failed){throw};$job.BlockedReason=$_.Exception.Message}
             try {$job.Paths=@(& $module {param($job)Get-JobSourcePaths $job} $sourceJob)} catch {$job.Paths=@($sourceJob.Disks | ForEach-Object {$_.Path});if($sourceJob.Zip){$job.Paths=@($sourceJob.Zip)};$job.SourceBlockReason='Source references could not be resolved.'}
             $jobs.Add($job)
         }
-        & $module {param($raw)Set-PlaylistOutputConflicts $raw} $raw
+        & $module {param($raw,$cancel)Set-PlaylistOutputConflicts $raw -CancellationCheck $cancel} $raw $checkMembers
         foreach($job in $jobs){if($job.SourceJob.Error){$job.BlockedReason=$job.SourceJob.Error}}
     } elseif($Operation -in 'C64','ZX'){
         $System=@{C64='COMMODORE';ZX='ZXS'}[$Operation]
-        $raw=@(& $module {param($src,$dst,$storage,$operation)Get-ConversionSourceGroups $src $dst $storage $operation} $src $dst $Storage $Operation)
+        $raw=@(& $module {param($src,$dst,$storage,$operation,$cancel)Get-ConversionSourceGroups $src $dst $storage $operation -CancellationCheck $cancel} $src $dst $Storage $Operation $CancellationCheck)
         if($raw.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
         foreach($group in $raw){
             if($CancellationCheck){& $CancellationCheck}
@@ -703,11 +737,12 @@ function Start-ApplicationBrokerBatch {
                 # completion claims. Companion bytes remain exact source hashes.
                 $renamedNames=& $module {param($items)Get-ConversionRenameMap $items} $group.Items
                 foreach($member in $group.Items){
+                    if($job.Files.get_Count() % 128 -eq 0){& $checkMembers}
                     $key=Get-ApplicationBrokerRelative $member.InputPath $src
                     if(-not $state.SourceSnapshot.Files.ContainsKey($key)){throw 'Converter input was not present in the frozen source manifest.'}
                     $input=$state.SourceSnapshot.Files[$key]
                     if($member.Type -eq 'Zip'){
-                        if(-not $archives.ContainsKey($member.InputPath)){$archives[$member.InputPath]=Get-ApplicationBrokerArchive $module $member.InputPath -InspectMedia $Operation -RenamedNames $renamedNames}
+                        if(-not $archives.ContainsKey($member.InputPath)){$archives[$member.InputPath]=Get-ApplicationBrokerArchive $module $member.InputPath -InspectMedia $Operation -RenamedNames $renamedNames -CancellationCheck $checkMembers}
                         $input=$archives[$member.InputPath][$member.EntryName]
                     }
                     if(-not $input){throw 'Converter archive member was not present in the frozen source manifest.'}
@@ -716,30 +751,23 @@ function Start-ApplicationBrokerBatch {
                     Add-ApplicationBrokerExpectedFile $job.Files $member.Name $input
                     if($member.Converter){$job.Files[$member.Name].Converter=$member.Converter;$job.Files[$member.Name].Hash='';$job.Files[$member.Name].Length=-1L}
                 }
-                if(-not $job.Files.Count){$job.BlockedResult='Skipped';throw 'No supported disk images.'}
+                if(-not $job.Files.get_Count()){$job.BlockedResult='Skipped';throw 'No supported disk images.'}
                 $job.DiskNames=@($group.Items | Where-Object {$_.Media} | ForEach-Object {$_.Name} | Sort-Object)
                 $job.Writes=@($plan.DataWrites);$job.Retired=@()
                 $job.DataKind='Zip';if($plan.LooseFiles){$job.DataKind='Files'}elseif($plan.DataWrites[0].Folder){$job.DataKind='Folder'}
                 $job.Conflicts=@($plan.DataWrites | Where-Object {Test-Path -LiteralPath $_.Destination})
-            } catch {$job.BlockedReason=$_.Exception.Message}
+            } catch {if($pollState.Failed){throw};$job.BlockedReason=$_.Exception.Message}
             $jobs.Add($job)
         }
     }
     if($CancellationCheck){& $CancellationCheck}
     if($jobs.Count -gt 20000){throw 'This batch contains more than 20,000 jobs. Split the collection into smaller batches.'}
-    $descriptorSnapshot=$null
-    if($SourcePolicy -eq 'Remove') {
-        $descriptorSnapshot=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach($relative in $state.SourceSnapshot.Files.Keys) {
-            if([IO.Path]::GetExtension($relative) -in @('.cue','.m3u','.m3u8')){$descriptorSnapshot[(Join-Path $src $relative)]=$state.SourceSnapshot.Files[$relative]}
-        }
-    }
     $sourcePlan=& $sourceModule {param($src,$policy,$descriptors)New-SourcePolicyPlan $src $policy -DescriptorSnapshot $descriptors} $src $SourcePolicy $descriptorSnapshot
     foreach($job in $jobs){
         if($CancellationCheck){& $CancellationCheck}
         if(-not $job.BlockedReason){try{Assert-ApplicationBrokerFileNames $job.Files $job.DataKind;Assert-ApplicationBrokerJobPaths $state $Operation $job $archives}catch{$job.BlockedReason=$_.Exception.Message}}
     }
-    Set-ApplicationBrokerParentCaseConflicts $state $jobs.ToArray()
+    Set-ApplicationBrokerParentCaseConflicts $state $jobs.ToArray() -CancellationCheck $CancellationCheck
     $jobMap=@{};$conflicts=@{}
     foreach($job in $jobs){
         if($CancellationCheck){& $CancellationCheck}
@@ -819,15 +847,15 @@ function Get-ApplicationBrokerReceiptBucket($Expected,$Batch,$Index) {
 }
 
 function Assert-ApplicationBrokerManifest([hashtable]$Expected,[hashtable]$Actual,$Batch,$ReceiptStore,[switch]$ExactNames) {
-    if($Expected.Count -ne $Actual.Count){throw 'Staged output file count does not match the independent source plan.'}
+    if($Expected.get_Count() -ne $Actual.get_Count()){throw 'Staged output file count does not match the independent source plan.'}
     $actualNames=$null
     if($ExactNames){
         # ZIP member names survive publication verbatim. CUE and playlist
         # references must still resolve on the case-sensitive destination.
         $actualNames=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-        foreach($name in $Actual.Keys){[void]$actualNames.Add($name)}
+        foreach($name in $Actual.get_Keys()){[void]$actualNames.Add($name)}
     }
-    foreach($name in $Expected.Keys){
+    foreach($name in $Expected.get_Keys()){
         if(-not $Actual.ContainsKey($name)){throw 'Staged output is missing an expected member.'}
         if($ExactNames -and -not $actualNames.Contains($name)){throw 'Staged ZIP member spelling does not match the independent source plan.'}
         $expectedFile=$Expected[$name];$actualFile=$Actual[$name]
@@ -866,7 +894,7 @@ function Assert-ApplicationBrokerOwnership($Batch,$Job,[string]$DestinationRoot,
         & $Batch.Module {param($job,$profile,$dst,$references)
             $script:DiskExtensions=@($profile.Extensions)
             $names=@($job.Plan.ContentNames)
-            if(-not $job.Plan.PSObject.Properties['PreserveLoose'] -or -not $job.Plan.PreserveLoose){$names+=@($job.Files.Keys)}
+            if(-not $job.Plan.PSObject.Properties['PreserveLoose'] -or -not $job.Plan.PreserveLoose){$names+=@($job.Files.get_Keys())}
             Assert-NoMediaNesting $job.SourceJob $dst $job.Plan.ZipMode
             Assert-PlaylistOutputOwnership $job.Plan $names $references
         } $Job $Batch.Profile $DestinationRoot $ReferenceIndex
@@ -960,8 +988,8 @@ function Copy-ApplicationBrokerOutput($State,$Batch,$Job,$ReceiptStore,$Referenc
                 # and deletion while its bytes are copied and hashed.
                 $actual=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
                 $inventory=Get-ApplicationBrokerTree $childPath -RequireSingleLink -MaximumEntries 50000 -MetadataOnly -CancellationCheck $CancellationCheck
-                if($inventory.Files.Count -ne $Job.Files.Count){throw 'Staged output contains extra or missing files.'}
-                foreach($name in $Job.Files.Keys){
+                if($inventory.Files.get_Count() -ne $Job.Files.get_Count()){throw 'Staged output contains extra or missing files.'}
+                foreach($name in $Job.Files.get_Keys()){
                     if($CancellationCheck){& $CancellationCheck}
                     if(-not $inventory.Files.ContainsKey($name)){throw 'Staged output member is missing.'}
                     $target=Join-Path $stage $name;[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
@@ -973,18 +1001,18 @@ function Copy-ApplicationBrokerOutput($State,$Batch,$Job,$ReceiptStore,$Referenc
                 # alias. Verify the copied namespace by enumeration, not by
                 # reopening planned paths that may name the same directory.
                 $copied=Get-ApplicationBrokerTree $stage -RequireSingleLink -MaximumEntries 50000 -MetadataOnly -CancellationCheck $CancellationCheck
-                if($copied.Files.Count -ne $Job.Files.Count){throw 'Copied output file count does not match the independent source plan.'}
+                if($copied.Files.get_Count() -ne $Job.Files.get_Count()){throw 'Copied output file count does not match the independent source plan.'}
                 $copiedNames=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-                foreach($name in $copied.Files.Keys){[void]$copiedNames.Add($name)}
-                foreach($name in $Job.Files.Keys){
+                foreach($name in $copied.Files.get_Keys()){[void]$copiedNames.Add($name)}
+                foreach($name in $Job.Files.get_Keys()){
                     if(-not $copiedNames.Contains($name)){throw 'Copied output member spelling does not match the independent source plan.'}
                 }
                 $items.Add([pscustomobject]@{Staged=$stage;Destination=$write.Destination;Folder=$true;Manifest=$actual;Hash=$null})
             } else {
                 $lengths=$null
                 if($Job.DataKind -eq 'Files'){
-                    if($expected.Count -ne 1){throw 'Single-file output plan has multiple members.'}
-                    $lengths=Get-ApplicationBrokerExpectedLengths $expected[@($expected.Keys)[0]] $Batch $ReceiptStore
+                    if($expected.get_Count() -ne 1){throw 'Single-file output plan has multiple members.'}
+                    $lengths=Get-ApplicationBrokerExpectedLengths $expected[@($expected.get_Keys())[0]] $Batch $ReceiptStore
                 }
                 elseif($Job.ContainerHash){$lengths=@($State.SourceSnapshot.Files[(Get-ApplicationBrokerRelative $Job.SourceJob.Zip (Join-Path $State.OriginalRoot 'SRC'))].Length)}
                 $copied=Get-ApplicationBrokerFile $childPath $workDst $stage -SingleLink -AllowedLengths $lengths -ArchiveBudget:($Job.DataKind -eq 'Zip') -CancellationCheck $CancellationCheck
@@ -992,8 +1020,8 @@ function Copy-ApplicationBrokerOutput($State,$Batch,$Job,$ReceiptStore,$Referenc
                 $actual=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
                 if($Job.DataKind -eq 'Zip'){$actual=Get-ApplicationBrokerArchive $Batch.Module $stage -CancellationCheck $CancellationCheck}
                 else {
-                    if($expected.Count -ne 1){throw 'Single-file output plan has multiple members.'}
-                    $name=@($expected.Keys)[0];$actual[$name]=$copied
+                    if($expected.get_Count() -ne 1){throw 'Single-file output plan has multiple members.'}
+                    $name=@($expected.get_Keys())[0];$actual[$name]=$copied
                 }
                 Assert-ApplicationBrokerManifest $expected $actual $Batch $ReceiptStore -ExactNames:($Job.DataKind -eq 'Zip')
                 $items.Add([pscustomobject]@{Staged=$stage;Destination=$write.Destination;Folder=$false;Hash=$copied.Hash})
@@ -1025,7 +1053,7 @@ function Get-ApplicationBrokerBackupManifest($State,[string]$Relative,[switch]$I
         $tree=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         foreach($name in @('')+@($State.DestinationSnapshot.Directories)){$tree[$name]=[pscustomobject]@{Files=(New-Object 'Collections.Generic.List[string]');Children=(New-Object 'Collections.Generic.List[string]')}}
         foreach($name in $State.DestinationSnapshot.Directories){$cut=$name.LastIndexOf('/');$parent='';if($cut -ge 0){$parent=$name.Substring(0,$cut)};$tree[$parent].Children.Add($name)}
-        foreach($name in $State.DestinationSnapshot.Files.Keys){$cut=$name.LastIndexOf('/');$parent='';if($cut -ge 0){$parent=$name.Substring(0,$cut)};$tree[$parent].Files.Add($name)}
+        foreach($name in $State.DestinationSnapshot.Files.get_Keys()){$cut=$name.LastIndexOf('/');$parent='';if($cut -ge 0){$parent=$name.Substring(0,$cut)};$tree[$parent].Files.Add($name)}
         $State.DestinationTree=$tree
     }
     if($IndexOnly){return}
@@ -1216,7 +1244,14 @@ function Complete-ApplicationBrokerBatch {
                 if($file.State -notin 'Removed','Failed'){$file.State='Kept';$file.Reason='Application cancelled; remaining originals kept.'}
             }
         }
+        # A loose set can have the same title as an archive (Game.zip.adf and
+        # Game.zip). Keep the original label and distinguish the two in Detail.
+        $seenLabels=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $sharedLabels=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach($job in $batch.Jobs.Values){
+            if($job.SourceJob -and -not $seenLabels.Add($job.SourceJob.Source)){
+                [void]$sharedLabels.Add($job.SourceJob.Source)
+            }
             if(-not $processedIds.Contains($job.JobId)){
                 $detail='The worker did not complete this input; original kept.'
                 $uncompletedResult='Failed'
@@ -1232,7 +1267,13 @@ function Complete-ApplicationBrokerBatch {
             $retained=$retainedStaging[$result.JobId]
             if($retained -and $retained.Count){$result.Detail+=' WARNING: Publication staging cleanup was incomplete; review retained paths: '+($retained -join ' | ')+'.'}
             $job=$batch.Jobs[$result.JobId];$playlist='';$destination='';$diskImages=0;$sourceName=$job.SourceKey
-            if($batch.Operation -in 'Playlist','C64','ZX'){$sourceName=$job.SourceJob.Source}
+            if($batch.Operation -in 'Playlist','C64','ZX'){
+                $sourceName=$job.SourceJob.Source
+                if($sharedLabels.Contains($sourceName)){
+                    if($job.SourceKey.StartsWith('zip:',[StringComparison]::Ordinal)){$result.Detail='ZIP input. '+$result.Detail}
+                    elseif($job.SourceKey.StartsWith('files:',[StringComparison]::Ordinal)){$result.Detail='Loose media. '+$result.Detail}
+                }
+            }
             if($job.Plan){
                 if($batch.Operation -eq 'Playlist'){
                     $diskImages=@($job.Plan.DiskNames).Count;$destination=$job.Plan.RelativeData

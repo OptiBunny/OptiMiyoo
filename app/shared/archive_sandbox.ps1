@@ -129,7 +129,7 @@ function Assert-ArchiveSandboxMemberBudget($Archive) {
     foreach($entry in $Archive.Entries) {
         $name=[string]$entry.FullName
         if($name.Length -gt 4096){throw 'ZIP entry name exceeds the safe path-length limit.'}
-        $directory=$name.EndsWith('/') -or $name.EndsWith('\')
+        $directory=$name.EndsWith('/',[StringComparison]::Ordinal) -or $name.EndsWith('\',[StringComparison]::Ordinal)
         $end=$name.Length;if($directory){$end--}
         $components=1
         for($separator=$name.IndexOfAny($separators);$separator -ge 0 -and $separator -lt $end;$separator=$name.IndexOfAny($separators,$separator+1)) {
@@ -154,12 +154,12 @@ function Assert-ArchiveSandboxMemberNames($Archive,[switch]$RequireConsistentDir
     $directories=New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach($entry in $Archive.Entries) {
         $name=[string]$entry.FullName
-        $directory=$name.EndsWith('/') -or $name.EndsWith('\')
+        $directory=$name.EndsWith('/',[StringComparison]::Ordinal) -or $name.EndsWith('\',[StringComparison]::Ordinal)
         $normalized=$name.Replace('\','/')
         if($directory){$normalized=$normalized.Substring(0,$normalized.Length-1)}
         $parts=$normalized.Split('/')
         foreach($part in $parts) {
-            if([string]::IsNullOrEmpty($part) -or $part -in '.','..' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part -match '[<>:"|?*\x00-\x1f]' -or $part -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)') {throw 'ZIP entry has an unsafe Windows path component.'}
+            if([string]::IsNullOrEmpty($part) -or $part -in '.','..' -or $part.EndsWith('.',[StringComparison]::Ordinal) -or $part.EndsWith(' ',[StringComparison]::Ordinal) -or $part -match '[<>:"|?*\x00-\x1f]' -or $part -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)') {throw 'ZIP entry has an unsafe Windows path component.'}
         }
         if(-not $seen.Add($normalized)){throw 'Unsafe or duplicate ZIP entry path.'}
         $directoryCount=$parts.Length-1;if($directory){$directoryCount=$parts.Length}
@@ -197,7 +197,7 @@ function Assert-ArchiveSandboxOutputPaths($Archive,[string]$Operation,[string]$D
     # Include explicit empty directories, which do not appear in payload hashes.
     # Check the whole archive before creating any extraction output.
     foreach($entry in $Archive.Entries) {
-        $directory=$entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')
+        $directory=$entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)
         $relative=$entry.FullName.Replace('\','/').TrimEnd('/').Replace('/',[IO.Path]::DirectorySeparatorChar)
         $target=[IO.Path]::GetFullPath((Join-Path $full $relative))
         if([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or -not $target.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){throw 'ZIP entry leaves its extraction folder.'}
@@ -212,11 +212,14 @@ function Invoke-ArchiveSandbox {
           [ValidateSet('Media','Floppy')][string]$Profile='Media',
           [ValidateSet('Hash','Extract','Read','File')][string]$Operation='Hash',
           [int]$EntryIndex=-1,[string]$Destination,[long]$MaximumBytes=16777216,[scriptblock]$Progress=$null,
-          [ValidateSet('.g64','.dsk','.m3u','.m3u8','.cue')][string[]]$InspectExtensions=@(),[scriptblock]$InspectPayload=$null)
+          [ValidateSet('.g64','.dsk','.m3u','.m3u8','.cue')][string[]]$InspectExtensions=@(),[scriptblock]$InspectPayload=$null,
+          [scriptblock]$CancellationCheck=$null)
     if ((Get-Command Test-ApplicationWorker -ErrorAction SilentlyContinue) -and (Test-ApplicationWorker)) {
+        if($PSBoundParameters.ContainsKey('CancellationCheck')){throw 'Archive cancellation checks are host-only.'}
         if($InspectExtensions.Count -or $InspectPayload){throw 'Archive payload inspection is host-only.'}
         return (Invoke-ApplicationArchive @PSBoundParameters)
     }
+    if($CancellationCheck -and $Operation -ne 'Hash'){throw 'Only archive planning can supply a cancellation check.'}
     if(($InspectExtensions.Count -gt 0) -ne ($null -ne $InspectPayload) -or ($InspectPayload -and ($Operation -ne 'Hash' -or $EntryIndex -ne -1))){throw 'Invalid trusted archive inspection request.'}
     $inspection=New-Object 'Collections.Generic.HashSet[int]'
     $toolRoot=Join-Path (Get-OptiScratchRoot) ('oas_'+[Guid]::NewGuid().ToString('N').Substring(0,16))
@@ -229,11 +232,17 @@ function Invoke-ArchiveSandbox {
         Assert-ArchiveSandboxMemberNames $Archive -RequireConsistentDirectoryCase:($Operation -eq 'Extract')
         Assert-ArchiveSandboxOutputPaths $Archive $Operation $Destination
         if($InspectPayload){
+            $literalExtensions=[Collections.Generic.HashSet[string]]::new($InspectExtensions,[StringComparer]::OrdinalIgnoreCase)
             [long]$inspectedBytes=0;[long]$inspectionLimit=64GB;if($Profile -eq 'Floppy'){$inspectionLimit=8GB}
             for($i=0;$i -lt $Archive.Entries.Count;$i++){
                 $entry=$Archive.Entries[$i]
-                if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [IO.Path]::GetExtension($entry.FullName) -notin $InspectExtensions){continue}
-                if([IO.Path]::GetExtension($entry.FullName) -in '.m3u','.m3u8','.cue' -and $entry.Length -gt 1MB){throw 'Inspected conversion descriptor exceeds its supported text size limit.'}
+                if($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)){continue}
+                $extension=[IO.Path]::GetExtension($entry.FullName)
+                # Match media exactly as the planner does. Keep conservative descriptor checks.
+                if($extension -in '.m3u','.m3u8','.cue'){
+                    if($extension -notin $InspectExtensions){continue}
+                    if($entry.Length -gt 1MB){throw 'Inspected conversion descriptor exceeds its supported text size limit.'}
+                }elseif(-not $literalExtensions.Contains($extension)){continue}
                 if($entry.Length -gt 64MB -or $entry.Length -gt $inspectionLimit-$inspectedBytes){throw 'Inspected disk image exceeds its supported size limit.'}
                 $inspectedBytes+=$entry.Length;[void]$inspection.Add($i)
             }
@@ -256,11 +265,12 @@ function Invoke-ArchiveSandbox {
         $workerOperation=$Operation.ToLowerInvariant();if($Operation -eq 'File'){$workerOperation='extract'}
         $request.Add('OptiMiyooArchive1');$request.Add($workerOperation);$request.Add([string]$EntryIndex)
         foreach($entry in $Archive.Entries) {
-            $directory=$entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')
+            $directory=$entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)
             $kind='F';if($directory){$kind='D'}elseif($inspection.Contains($request.Count-3)){$kind='I'}
             $request.Add(('{0}|{1:X8}|{2}' -f $entry.Length,$checksums[$request.Count-3],$kind))
         }
         [IO.File]::WriteAllLines((Join-Path $job.WorkPath 'request.txt'),$request,[Text.Encoding]::ASCII)
+        if($CancellationCheck){$null=& $CancellationCheck}
         $job.Start([string]$inherited)
         $stdout=New-Object OptiMiyoo.NativeTextCapture($job.StandardOutput,1048576)
         $stderr=New-Object OptiMiyoo.NativeTextCapture($job.StandardError,1048576)
@@ -275,6 +285,8 @@ function Invoke-ArchiveSandbox {
             while($null -ne $stderr.NextLine()) {}
             if($clock.Elapsed.TotalMinutes -gt 30) {throw 'Archive sandbox exceeded its 30-minute time limit.'}
             if($stdout.LimitExceeded -or $stderr.LimitExceeded) {throw 'Archive sandbox diagnostic limit exceeded.'}
+            # A quiet worker may never emit a progress line while the user is waiting.
+            if($CancellationCheck){$null=& $CancellationCheck}
         }
         if(-not $stdout.Wait(5000) -or -not $stderr.Wait(5000) -or $stdout.Failure -or $stderr.Failure -or $stdout.LimitExceeded -or $stderr.LimitExceeded) {throw 'Archive sandbox diagnostic capture failed.'}
         # The native timer can record expiry before a naturally successful exit.
@@ -296,13 +308,14 @@ function Invoke-ArchiveSandbox {
                     $index=[int]$Matches[1];$length=[long]$Matches[2];$hash=$Matches[3]
                     if($index -ge $Archive.Entries.Count -or ($EntryIndex -ge 0 -and $index -ne $EntryIndex) -or $rows.ContainsKey($index)) {throw 'Archive sandbox returned an unexpected entry.'}
                     $entry=$Archive.Entries[$index]
-                    if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or $entry.Length -ne $length) {throw 'Archive sandbox returned mismatched entry metadata.'}
+                    if($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal) -or $entry.Length -ne $length) {throw 'Archive sandbox returned mismatched entry metadata.'}
                     $rows.Add($index,[pscustomobject]@{Length=$length;Hash=$hash})
+                    if($CancellationCheck -and $rows.Count % 128 -eq 0){$null=& $CancellationCheck}
                 }
                 if(-not $done) {throw 'Archive sandbox result was incomplete.'}
             } finally {$reader.Dispose()}
         } finally {$reportLease.Dispose()}
-        $expected=@($Archive.Entries | Where-Object {-not $_.FullName.EndsWith('/') -and -not $_.FullName.EndsWith('\')}).Count
+        $expected=@($Archive.Entries | Where-Object {-not $_.FullName.EndsWith('/',[StringComparison]::Ordinal) -and -not $_.FullName.EndsWith('\',[StringComparison]::Ordinal)}).Count
         if($EntryIndex -ge 0) {$expected=1}
         if($rows.Count -ne $expected) {throw 'Archive sandbox did not verify all requested payloads.'}
         if($Operation -eq 'Extract') {
@@ -316,7 +329,7 @@ function Invoke-ArchiveSandbox {
                 $target=[IO.Path]::GetFullPath((Join-Path $Destination $relative))
                 if([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or -not $target.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {throw 'ZIP entry leaves its extraction folder.'}
                 Assert-PlainOutputParents $target $Destination
-                if($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {[void][IO.Directory]::CreateDirectory($target)}
+                if($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)) {[void][IO.Directory]::CreateDirectory($target)}
             }
         }
         if($Operation -eq 'File') {
@@ -328,10 +341,12 @@ function Invoke-ArchiveSandbox {
         $archiveCommand=$PSCmdlet
         $payloadHashCallback={param([long]$done,[long]$total)
             if($archiveCommand.Stopping){throw [Management.Automation.PipelineStoppedException]::new()}
+            if($CancellationCheck -and $done -lt $total){$null=& $CancellationCheck}
         }.GetNewClosure()
         $payloadHashAction=[Action[long,long]]$payloadHashCallback
         $manifest=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$readBytes=$null
         foreach($index in $rows.Keys) {
+            if($CancellationCheck -and $manifest.get_Count() % 128 -eq 0){$null=& $CancellationCheck}
             $entry=$Archive.Entries[$index];$row=$rows[$index]
             if($Operation -ne 'Hash' -or $inspection.Contains($index)) {
                 $payload=Join-Path $job.WorkPath ('payload-{0:D5}.bin' -f $index)
@@ -366,7 +381,8 @@ function Invoke-ArchiveSandbox {
                         $targetParentLease=Open-SourcePolicyDirectoryLease ([IO.Path]::GetDirectoryName($target));$output=$null
                         try {
                             $output=[IO.File]::Open($target,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-                            $buffer=New-Object byte[] 1048576;$copied=0L;$copyClock=[Diagnostics.Stopwatch]::StartNew()
+                            $buffer=[byte[]]::new([int][Math]::Max(1L,[Math]::Min(1048576L,[long]$row.Length)))
+                            $copied=0L;$copyClock=[Diagnostics.Stopwatch]::StartNew()
                             while(($count=$payloadLease.Stream.Read($buffer,0,$buffer.Length)) -gt 0) {
                                 $output.Write($buffer,0,$count);$copied+=$count
                                 if($Progress -and $copyClock.ElapsedMilliseconds -ge 250){& $Progress $index $Archive.Entries.Count $copied $row.Length | Out-Null;$copyClock.Restart()}

@@ -5,7 +5,7 @@
 function Assert-ConversionRelativeName([string]$Name) {
     if ([string]::IsNullOrWhiteSpace($Name) -or [IO.Path]::IsPathRooted($Name) -or $Name.Contains('\') -or $Name.IndexOfAny([char[]]":`r`n") -ge 0) {throw 'Unsafe conversion output name.'}
     foreach ($part in $Name.Split('/')) {
-        if ($part -in '', '.', '..' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or $part.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $part -match '^(?i:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)') {throw 'Unsafe conversion output name.'}
+        if ($part -in '', '.', '..' -or $part.EndsWith('.',[StringComparison]::Ordinal) -or $part.EndsWith(' ',[StringComparison]::Ordinal) -or $part.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $part -match '^(?i:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)') {throw 'Unsafe conversion output name.'}
     }
 }
 
@@ -145,27 +145,38 @@ function Get-ConversionGameIdentity([string]$Relative,[bool]$Archive) {
     }
     $stem=$title;if ($parent) {$stem=$parent+'/'+$title}
     Assert-ConversionRelativeName $stem
-    foreach ($part in $stem.Split('/')) {if ($part.StartsWith('.')) {throw 'A game or collection name starts with a dot; rename the input.'}}
+    foreach ($part in $stem.Split('/')) {if ($part.StartsWith('.',[StringComparison]::Ordinal)) {throw 'A game or collection name starts with a dot; rename the input.'}}
     [pscustomobject]@{Stem=$stem;Tag=$tag;Error=$errorText}
 }
 
-function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot,[string]$Storage,[string]$Kind) {
+function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot,[string]$Storage,[string]$Kind,[scriptblock]$CancellationCheck=$null) {
     $items=New-Object 'System.Collections.Generic.List[object]';$pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($SourceRoot)
-    $extensions=@('.ipf','.dsk');if ($Kind -eq 'C64') {$extensions=@('.nib','.nbz','.g64')}
-    $scanned=0
-    while ($pending.Count) {foreach ($file in @([IO.DirectoryInfo]::new($pending.Pop()).GetFileSystemInfos() | Sort-Object Name)) {
+    # Only literal media and archive suffixes can select originals for removal.
+    [string[]]$extensions=@('.ipf','.dsk');if ($Kind -eq 'C64') {$extensions=@('.nib','.nbz','.g64')}
+    $mediaExtensions=[Collections.Generic.HashSet[string]]::new($extensions,[StringComparer]::OrdinalIgnoreCase)
+    $scanned=0;$checking=$false
+    if ($CancellationCheck) {$null=& $CancellationCheck}
+    Initialize-SourcePolicyNative
+    while ($pending.Count) {foreach ($file in (Get-OrderedSourceEntries $pending.Pop() $CancellationCheck)) {
+        if ($CancellationCheck -and $scanned % 128 -eq 0) {& $CancellationCheck}
         if (++$scanned -gt 100000) {throw 'Conversion input scan exceeds the entry limit.'}
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}
         if ($file.Attributes -band [IO.FileAttributes]::Directory) {$pending.Push($file.FullName);continue}
-        if ($file.Extension -notin @('.zip')+$extensions) {continue}
+        $isArchive=[string]::Equals($file.Extension,'.zip',[StringComparison]::OrdinalIgnoreCase)
+        if (-not $isArchive -and -not $mediaExtensions.Contains($file.Extension)) {continue}
         $entries=[Collections.Generic.List[object]]::new();$errorText='';$archive=$null;$hasMedia=$false
         try {
-            if ($file.Extension -ieq '.zip') {
+            if ($isArchive) {
                 $archive=Open-ArchiveWithBudget -Path $file.FullName -Profile Floppy
+                $entryIndex=0
                 foreach ($entry in $archive.Entries) {
-                    if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {continue}
+                    if ($CancellationCheck -and $entryIndex++ % 128 -eq 0) {
+                        # Never turn navigation or a failed host callback into a bad ZIP.
+                        $checking=$true; & $CancellationCheck; $checking=$false
+                    }
+                    if ($entry.FullName.EndsWith('/',[StringComparison]::Ordinal) -or $entry.FullName.EndsWith('\',[StringComparison]::Ordinal)) {continue}
                     $name=$entry.FullName.Replace('\','/');Assert-ConversionRelativeName $name
-                    $convert=[IO.Path]::GetExtension($name) -in $extensions
+                    $convert=$mediaExtensions.Contains([IO.Path]::GetExtension($name))
                     if ($convert) {$hasMedia=$true}
                     $entries.Add([pscustomobject]@{InputPath=$file.FullName;Type='Zip';EntryName=$entry.FullName;InputName=$name;Name=$name;Converter='';Media=$convert;Error='';SourceBlockReason=''})
                 }
@@ -175,9 +186,10 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
                 $entries.Add([pscustomobject]@{InputPath=$file.FullName;Type='Loose';EntryName=$null;InputName=$file.Name;Name=$file.Name;Converter='';Media=$true;Error='';SourceBlockReason=''})
             }
             if (-not $hasMedia) {$errorText='No supported disk images in this input.'}
-        } catch {$errorText=$_.Exception.Message} finally {if ($archive) {$archive.Dispose()}}
-        if ($entries.Count -eq 0) {$entries.Add([pscustomobject]@{InputPath=$file.FullName;Type=$(if ($file.Extension -ieq '.zip') {'Zip'} else {'Loose'});EntryName=$null;InputName=$file.Name;Name=$file.Name;Converter='';Media=$false;Error=$errorText;SourceBlockReason=''})}
+        } catch {if ($checking) {throw};$errorText=$_.Exception.Message} finally {if ($archive) {$archive.Dispose()}}
+        if ($entries.Count -eq 0) {$entries.Add([pscustomobject]@{InputPath=$file.FullName;Type=$(if ($isArchive) {'Zip'} else {'Loose'});EntryName=$null;InputName=$file.Name;Name=$file.Name;Converter='';Media=$false;Error=$errorText;SourceBlockReason=''})}
         foreach ($item in $entries) {
+            if ($CancellationCheck -and $items.Count % 128 -eq 0) {& $CancellationCheck}
             $item.Error=$errorText
             if ($item.Media) {
                 if ($Kind -eq 'ZX' -and [IO.Path]::GetExtension($item.Name) -ieq '.ipf') {$item.Name=[IO.Path]::ChangeExtension($item.Name,'.dsk').Replace('\','/');$item.Converter='HxC'}
@@ -187,7 +199,7 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
             $items.Add($item)
         }
     }}
-    New-ConversionGroups $items.ToArray() $SourceRoot $DestinationRoot $Storage
+    New-ConversionGroups $items.ToArray() $SourceRoot $DestinationRoot $Storage -CancellationCheck $CancellationCheck
 }
 
 function Get-ConversionDiskLabelKey([string]$Label) {
@@ -196,7 +208,7 @@ function Get-ConversionDiskLabelKey([string]$Label) {
     return [OptiMiyoo.ConversionDiskLabels]::Label($Label)
 }
 
-function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$DestinationRoot,[string]$Storage) {
+function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$DestinationRoot,[string]$Storage,[scriptblock]$CancellationCheck=$null) {
     if ($Storage -notin 'Auto','Zip','Loose','Folders') {throw 'Choose Auto, ZIPs, a folder per game or loose files.'}
     if ($Items.Count -gt 100000) {throw 'Conversion batch exceeds the output member limit.'}
     $prefix=[IO.Path]::GetFullPath($SourceRoot).TrimEnd('\','/')+'\';$auto=$Storage -eq 'Auto'
@@ -204,7 +216,9 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
     $groups=New-WindowsNameMap -InferredTitle:(-not $auto)
     $pathComparer=[OptiMiyoo.MediaTitleComparer]::Literal
     $lastArchivePath=$null;$lastArchiveRelative=$null;$lastArchiveIdentity=$null
+    $pollIndex=0
     foreach ($item in $Items) {
+        if ($CancellationCheck -and $pollIndex++ % 128 -eq 0) {& $CancellationCheck}
         $archive=$item.Type -eq 'Zip'
         if ($archive -and $lastArchiveIdentity -and [string]::Equals($item.InputPath,$lastArchivePath,[StringComparison]::Ordinal)) {
             # An archive's entries share one input path. Its validated name
@@ -219,7 +233,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
                 # Preserving the layout needs no inference from disk labels. Each
                 # loose input keeps its own path; each ZIP remains one container.
                 Assert-ConversionRelativeName $relative
-                foreach ($part in $relative.Split('/')) {if ($part.StartsWith('.')) {throw 'A game or collection name starts with a dot; rename the input.'}}
+                foreach ($part in $relative.Split('/')) {if ($part.StartsWith('.',[StringComparison]::Ordinal)) {throw 'A game or collection name starts with a dot; rename the input.'}}
                 $identity=[pscustomobject]@{Stem=$relative;Tag='';Error=''}
             } else {$identity=Get-ConversionGameIdentity $relative $archive}
             if ($archive) {
@@ -267,6 +281,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         }
         $names=[Collections.Generic.SortedDictionary[string,object]]::new($pathComparer);$tags=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($item in $group.Items) {
+            if ($CancellationCheck -and $pollIndex++ % 128 -eq 0) {& $CancellationCheck}
             try {
                 Assert-ConversionRelativeName $item.Name
                 if ($names.ContainsKey($item.Name)) {throw 'Several input images have the same output name.'};$names[$item.Name]=$true
@@ -279,7 +294,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             # Extension changes can turn a file into another member's parent.
             # Check the complete name set so input order and container layout
             # cannot hide a conflict; only walk each member's own ancestors.
-            foreach ($name in $names.Keys) {
+            foreach ($name in $names.get_Keys()) {
                 $parent=([string][IO.Path]::GetDirectoryName($name)).Replace('\','/')
                 while ($parent) {
                     if ($names.ContainsKey($parent)) {$group.Error='A converted output file overlaps another output member directory.';break}
@@ -294,6 +309,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         if ($loose) {
             $parent=([string][IO.Path]::GetDirectoryName($group.Stem)).Replace('\','/')
             foreach ($item in $group.Items) {
+                if ($CancellationCheck -and $pollIndex++ % 128 -eq 0) {& $CancellationCheck}
                 $name=$item.Name;if ($parent) {$name=$parent+'/'+$name}
                 $write=[pscustomobject]@{Name=$name;Destination=[IO.Path]::GetFullPath((Join-Path $DestinationRoot $name));Folder=$false;Role='Data';MemberName=$item.Name}
                 $writes.Add($write)
@@ -320,6 +336,7 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
         $marks[$Path]=[pscustomobject]@{Owners=$owners[$Path];Sequence=$markState.Sequence;Message=$Reason}
     }
     foreach ($path in @($owners.Keys)) {
+        if ($CancellationCheck -and $pollIndex++ % 128 -eq 0) {& $CancellationCheck}
         if ($owners[$path].Count -gt 1) {& $markOwners $path 'Several games share an output filename. Rename the conflicting images or choose ZIPs or folders.'}
         $parent=[IO.Path]::GetDirectoryName($path)
         while ($parent) {
@@ -435,7 +452,7 @@ function Get-ConversionCueDependencies([string]$Path,[string]$Root,$DescriptorCa
         if($track.StartsWith('\\?\',[StringComparison]::Ordinal) -or $track.StartsWith('\\.\',[StringComparison]::Ordinal)){throw 'An existing CUE has an unsupported device path; output kept.'}
         $colon=$track.IndexOf(':');if($colon -ge 0 -and ($colon -ne 1 -or $track.IndexOf(':',2) -ge 0)){throw 'An existing CUE has an unsupported stream or path syntax; output kept.'}
         # A leading slash belongs to the descriptor's volume, not the process drive.
-        if($track.StartsWith('\') -and -not $track.StartsWith('\\')){$track=[IO.Path]::Combine([IO.Path]::GetPathRoot($Path),$track.TrimStart('\'))}
+        if($track.StartsWith('\',[StringComparison]::Ordinal) -and -not $track.StartsWith('\\',[StringComparison]::Ordinal)){$track=[IO.Path]::Combine([IO.Path]::GetPathRoot($Path),$track.TrimStart('\'))}
         elseif(-not [IO.Path]::IsPathRooted($track)){$track=Join-Path ([IO.Path]::GetDirectoryName($Path)) $track}
         [IO.Path]::GetFullPath($track)
     }
@@ -491,7 +508,7 @@ function Assert-ConversionGroupOwnership($Group,[string]$DestinationRoot,$Descri
             $archive=Open-ArchiveWithBudget -Path $existing.FullName -Profile Floppy
             try {foreach ($entry in $archive.Entries) {
                 $name=$entry.FullName.Replace('\','/')
-                if ($name.EndsWith('/')) {
+                if ($name.EndsWith('/',[StringComparison]::Ordinal)) {
                     if (-not $directories.Contains($name.TrimEnd('/'))) {throw 'Existing ZIP contains unrelated folders; it was kept.'}
                 } elseif (-not $names.Contains($name)) {throw 'Existing ZIP contains unrelated files; it was kept.'}
             }} finally {$archive.Dispose()}
@@ -572,8 +589,8 @@ function New-ConversionArchive([string]$Directory,[string]$Destination) {
     $archive=Open-ArchiveWithBudget -Path $Destination -Profile Floppy
     try {
         $actual=Invoke-ArchiveSandbox -ZipPath $Destination -Archive $archive -Profile Floppy -Operation Hash
-        if ($actual.Count -ne $expected.Count) {throw 'Converted ZIP member count changed.'}
-        foreach ($name in $expected.Keys) {if (-not $actual.ContainsKey($name) -or $actual[$name].Hash -ne $expected[$name].Hash -or $actual[$name].Length -ne $expected[$name].Length) {throw 'Converted ZIP failed content verification.'}}
+        if ($actual.get_Count() -ne $expected.get_Count()) {throw 'Converted ZIP member count changed.'}
+        foreach ($name in $expected.get_Keys()) {if (-not $actual.ContainsKey($name) -or $actual[$name].Hash -ne $expected[$name].Hash -or $actual[$name].Length -ne $expected[$name].Length) {throw 'Converted ZIP failed content verification.'}}
     } finally {$archive.Dispose()}
 }
 
@@ -682,7 +699,15 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
         $temp=$null;$tempOwned=$false;$tempIdentity='';$tempLease=$null;$commit=$null;$outputLocks=New-Object 'Collections.Generic.List[IDisposable]';$leases=New-Object 'System.Collections.Generic.List[IDisposable]';$hashes=@{}
         try {
             Write-Event 'GAME' ('{0}/{1} | {2}' -f ($script:Processed+1),$script:Total,$group.Source)
-            if ($group.Error) {if ($group.Error -eq 'No supported disk images in this input.') {$script:Skipped++;Write-Notice 'SKIP' $group.Error;continue};throw $group.Error}
+            if ($group.Error) {
+                if ($group.Error -eq 'No supported disk images in this input.') {
+                    $script:Skipped++
+                    Set-GameOutcomeDisplay Skipped $group.Error
+                    Write-Notice 'SKIP' $group.Error
+                    continue
+                }
+                throw $group.Error
+            }
             $conflicts=@($group.Plan.DataWrites | Where-Object {Test-Path -LiteralPath $_.Destination});$overwrite=$false
             if ($conflicts.Count) {
                 $choice=$policy
@@ -693,7 +718,12 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
                     elseif ($choice -eq 'SkipAll') {$policy='Skip';$choice='Skip'}
                     elseif ($choice -notin 'Overwrite','Skip') {$choice='Ask'}
                 }
-                if ($choice -eq 'Skip') {$script:Skipped++;Write-Notice 'SKIP' ($group.Source+' - existing output kept.');continue}
+                if ($choice -eq 'Skip') {
+                    $script:Skipped++
+                    Set-GameOutcomeDisplay Skipped 'Existing output kept.'
+                    Write-Notice 'SKIP' ($group.Source+' - existing output kept.')
+                    continue
+                }
                 $overwrite=$true
             }
             Assert-ConversionGroupOwnership $group $destinationRoot $descriptorCache
@@ -731,14 +761,21 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
             $commit=Save-ConversionGroup $group $convertedDir $destinationRoot $overwrite $descriptorCache -OutputLocks $outputLocks
             Complete-SourcePolicyJob $sourcePlan $group.SourceKey $hashes $commit.Outputs
             Complete-ApplicationCurrentJob
-            $script:Ok++;Write-Notice 'READY' ($group.Source+' | prepared for final checks: '+$group.Plan.RelativeData)
-        } catch {$script:Failed++;Write-Notice 'FAILED' ($group.Source+' | '+$_.Exception.Message);Write-Log ($_ | Out-String)}
+            $script:Ok++
+            Set-GameOutcomeDisplay Ready $group.Plan.RelativeData
+            Write-Notice 'READY' ($group.Source+' | prepared for final checks: '+$group.Plan.RelativeData)
+        } catch {
+            $script:Failed++
+            Set-GameOutcomeDisplay Failed $group.Source
+            Write-Notice 'FAILED' ($group.Source+' | '+$_.Exception.Message)
+            Write-Log ($_ | Out-String)
+        }
         finally {
             foreach ($lease in $leases) {$lease.Dispose()}
             foreach ($lock in $outputLocks) {$lock.Dispose()}
             if ($tempLease) {$tempLease.Dispose()}
             if ($tempOwned -and $tempIdentity) {Remove-ConversionScratchDirectory $temp (Get-OptiScratchRoot) $tempIdentity}
-            $script:Processed++
+            $script:Processed++; $script:UiSetOutcome=''
         }
     }
     Invoke-SourcePolicyCleanup $sourcePlan {param($kind,$message) Write-Notice $kind $message}

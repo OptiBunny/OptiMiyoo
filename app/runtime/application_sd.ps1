@@ -322,26 +322,32 @@ function Invoke-ApplicationSdChecklist {
             if(-not $item.Available){$message=$item.Id+': '+$item.Reason+'.';continue}
             $targets=@($item)
         }
-        # The next toggle follows the requested intent. The checkbox previews
-        # only what Apply can actually save from the pinned original.
-        $next='Off'
+        # A refused Off can leave every box checked. Toggle all can still
+        # disable the other systems. If none can turn Off, let a second press
+        # reset the request. A blocked On still counts toward the next toggle.
+        $allChecked=($number -eq 1)
+        $canDisable=$false
+        $allRequestedOn=$true
         foreach($item in $targets){
+            if($item.State -ne 'On'){$allChecked=$false}
+            if(-not $item.OffBlockReason){$canDisable=$true}
             $requested=if($item.Intent -eq 'Keep'){$item.State}else{$item.Intent}
-            if($requested -ne 'On'){$next='On';break}
+            if($requested -ne 'On'){$allRequestedOn=$false}
         }
+        $next=if($allRequestedOn -or ($allChecked -and $canDisable)){'Off'}else{'On'}
         $blocked=0
         foreach($item in $targets){
             $item.Intent=$next
             $reason=if($next -eq 'On'){$item.OnBlockReason}else{$item.OffBlockReason}
             if($reason){
                 $item.State=$item.OriginalState
-                $message=$item.Id+': '+$reason+'.'
                 $blocked++
+                $subject=if($blocked -gt 1){$blocked.ToString()+' systems'}else{$item.Id}
+                $message=$subject+': '+$reason+'.'
             }else{
                 $item.State=$next
             }
         }
-        if($blocked -gt 1){$message=$blocked.ToString()+' settings will stay unchanged.'}
     }
     } finally {if($null -ne $controlC){[Console]::TreatControlCAsInput=$controlC}}
 }
@@ -380,6 +386,31 @@ function Get-ApplicationSdFileTypeState([byte[]]$Bytes,[string[]]$Extensions) {
     if($null -eq $Bytes -or -not $Extensions.Count){return 'Unknown'}
     try{return (Get-OnionSetupExtensionState -Original $Bytes -Extensions $Extensions)}
     catch{return 'Unknown'}
+}
+
+# Fatal errors bypass the results page. Keep exact recovery paths visible
+# there too, without suggesting an unverified backup or repeating the one
+# already named in explicit restoration instructions.
+function Get-ApplicationSdRecoverySummary($State,[int]$Changed,[string]$NamedBackup='') {
+    $summary=' Completed config updates kept: '+$Changed+'.'
+    foreach($backup in $State.UnverifiedBackups){
+        $summary+=' Do not restore from incomplete or unverified backup: '+$backup.Path+'.'
+    }
+    foreach($backup in $State.VerifiedBackups){
+        if(-not [StringComparer]::Ordinal.Equals($backup.Path,$NamedBackup)){
+            $summary+=' Verified original config backup: '+$backup.Path+'.'
+        }
+    }
+    return $summary
+}
+
+function New-ApplicationSdCleanupFailure($State,[int]$Changed,$Failures) {
+    if(-not $State.VerifiedBackups.Count -and -not $State.UnverifiedBackups.Count){return $Failures[0]}
+    $cause=$Failures[0].Exception
+    $message='SD setup cleanup failed.'+(Get-ApplicationSdRecoverySummary $State $Changed)+' Cleanup error: '+$cause.Message
+    $failure=[IO.IOException]::new($message,$cause)
+    $failure.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($Failures | ForEach-Object {$_.Exception.Message})
+    return $failure
 }
 
 function Complete-ApplicationSdSession {
@@ -432,6 +463,9 @@ function Complete-ApplicationSdSession {
                 $skipped++;$results.Add([pscustomobject]@{System=$file.Folder;State='Kept';FileTypeState=$before;Failed=$false;Reason=$reason});continue
             }
             $after=Get-ApplicationSdFileTypeState $file.Expected $file.Extensions
+            # Reading a large config can take time. Honor a stop that arrived
+            # during the read before starting this backup and write as a unit.
+            if(Test-ApplicationSdCancellation $ApplicationSession){$cancelled=$true;break}
             $writeLease=$null;$backupLease=$null;$backupDirectoryLease=$null;$writeStarted=$false;$restored=$false;$writeFailure=$null
             $failureStep='Could not open config.json for writing.'
             try {
@@ -467,8 +501,7 @@ function Complete-ApplicationSdSession {
                     try{& $script:ApplicationSdModule {param($stream,$bytes)Write-OnionBytesVerified $stream $bytes 'Restored config'} $writeLease.Stream $file.Bytes;$restored=$true}
                     catch{
                         $recovery='SD restoration failed; restore '+$file.Path+' from verified backup '+$backupPath+' before using this card.'
-                        $recovery+=' Completed config updates kept: '+$changed+'.'
-                        foreach($unverified in $state.UnverifiedBackups){$recovery+=' Do not restore from incomplete or unverified backup: '+$unverified.Path+'.'}
+                        $recovery+=Get-ApplicationSdRecoverySummary $state $changed $backupPath
                         throw $recovery
                     }
                 }
@@ -498,12 +531,11 @@ function Complete-ApplicationSdSession {
                     $message='SD config update failed for '+$file.Path+'.'
                     if($restored){$message+=' Original settings were restored.'}
                     else{$message+=' This config was not updated.'}
-                    $message+=' Completed config updates kept: '+$changed+'.'
-                    foreach($unverified in $state.UnverifiedBackups){$message+=' Do not restore from incomplete or unverified backup: '+$unverified.Path+'.'}
+                    $message+=Get-ApplicationSdRecoverySummary $state $changed
                     $message+=' Write error: '+$writeFailure.Exception.Message
                     throw [IO.IOException]::new($message,$writeFailure.Exception)
                 }
-                throw $cleanupFailures[0]
+                throw (New-ApplicationSdCleanupFailure $state $changed $cleanupFailures)
             }
         }
         if(-not $cancelled){$cancelled=Test-ApplicationSdCancellation $ApplicationSession}
@@ -520,7 +552,7 @@ function Complete-ApplicationSdSession {
         if($cleanupFailures.Count){
             if($primaryFailure){
                 $primaryFailure.Exception.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($cleanupFailures | ForEach-Object {$_.Exception.Message})
-            }else{throw $cleanupFailures[0]}
+            }else{throw (New-ApplicationSdCleanupFailure $state $changed $cleanupFailures)}
         }
     }
 }
@@ -644,12 +676,18 @@ function Resolve-ApplicationSdInput([string]$Text,[switch]$Literal) {
     }
     try {Assert-ApplicationRootIdentity -Path $candidate;$choice.Path=[IO.Path]::GetFullPath($candidate)}
     catch {$choice.Error='Check the SD path / B/Esc: Back / Q: Exit'}
-    # Some Windows PowerShell runtimes trim Unicode whitespace in GetFullPath.
-    # Refuse that normalization rather than silently selecting a sibling folder.
-    $trailingWhitespace=[regex]::Match($candidate,'\s+$').Value
-    if($choice.Path -and $trailingWhitespace -and -not $choice.Path.EndsWith($trailingWhitespace,[StringComparison]::Ordinal)){
-        $choice.Path=$null
-        $choice.Error='Windows cannot preserve this path ending. Use another path / B/Esc: Back / Q: Exit'
+    # A final separator can hide whitespace loss until the folder is reopened
+    # without it. If validation refused the path, diagnose the bare spelling
+    # without ever returning that normalized path as a selection.
+    $bare=$candidate.TrimEnd('\','/')
+    $trailingWhitespace=[regex]::Match($bare,'\s+$').Value
+    if($trailingWhitespace){
+        if($choice.Path){$endingCheck=$choice.Path.TrimEnd('\','/')}
+        else{try{$endingCheck=[IO.Path]::GetFullPath($bare)}catch{return $choice}}
+        if(-not $endingCheck.EndsWith($trailingWhitespace,[StringComparison]::Ordinal)){
+            $choice.Path=$null
+            $choice.Error='Windows cannot preserve this path ending. Use another path / B/Esc: Back / Q: Exit'
+        }
     }
     return $choice
 }
@@ -757,9 +795,9 @@ function Invoke-ApplicationSdFolderPrompt {
             if([string]::Equals($selected,'Q',[StringComparison]::OrdinalIgnoreCase)){$selected=[pscustomobject]@{Choice='Exit'};break}
             $choice=Resolve-ApplicationSdInput $selected -Literal
             $text=$selected
-            # Retain quoting for a literal trailing space on every retry; a
-            # second Enter must not reinterpret that character as prompt padding.
-            if($selected.EndsWith(' ',[StringComparison]::Ordinal)){$text='"'+$selected+'"'}
+            # Keep spaces inside pasted quotes literal on retry. Another Enter
+            # must not turn a rejected value into a path or a B/Q command.
+            if($selected.StartsWith(' ',[StringComparison]::Ordinal) -or $selected.EndsWith(' ',[StringComparison]::Ordinal)){$text='"'+$selected+'"'}
             if ($choice.Error) {$message=$choice.Error;continue}
             if (-not [IO.Directory]::Exists($choice.Path)) {
                 $message='Folder not found. Check your SD path / B/Esc: Back / Q: Exit';continue

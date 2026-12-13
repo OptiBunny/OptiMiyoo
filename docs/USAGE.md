@@ -31,9 +31,18 @@ deletes after it. Plain text prompts, including the SD path, accept typing and
 
 Copy one system's games into the app's `SRC` folder, using ZIPs, a folder per game,
 or individual files. Each ZIP is treated as one game, so include all its discs or tape sides.
-Finished files go into `DST`.
+Finished files go into `DST`. Check the file extension if a disk is missing
+from the batch. An invisible character in an extension can make it look like
+a supported one. Check the actual format before renaming a copy.
+OptiMiyoo rejects names that end in a space or a dot. A soft hyphen after
+a dot counts as the last character, even if Windows hides it.
 
 Double-click `OptiMiyoo.bat` to use the `SRC` and `DST` folders beside it.
+If the launcher cannot select the install path, leave the original folder
+intact. Extract the ZIP into a new empty folder with no square brackets
+anywhere in its path. This warning concerns the location of the app.
+A separate batch folder can still have brackets in its name.
+
 When you switch systems, create a new batch folder with its own `SRC` and empty
 `DST`. Put that system's games in its `SRC`, then drag the batch folder onto
 `OptiMiyoo.bat` and choose the matching menu option. You can keep earlier batches
@@ -201,6 +210,10 @@ through the complete details and report paths. Filename spaces are retained
 when result lines wrap. The final results replace the
 preparation progress screen, including when no files were published.
 
+If a ZIP and a loose disk set share a name, look for **ZIP input** or
+**Loose media** in the result details, log, or CSV **Detail** column.
+For example, `Game.zip` and `Game.zip.adf` can both appear as `Game.zip`.
+
 If the results say **Could not restore previous output from**, keep the backup
 at the path in the warning. Check the report for the affected output and copy
 the retained files to a separate recovery folder before trying again.
@@ -216,7 +229,10 @@ Review those locations before removing leftover files.
 
 To stop a batch and return to its settings, press **B / Esc**. To stop and
 quit, press **Q** or **Ctrl+C**. A file already being saved may finish first.
-Saved outputs stay in `DST`. Stopping cannot restore originals already removed.
+OptiMiyoo checks for a stop request while reading ZIPs and verifying files.
+If removal of a group of related originals has started, that group can finish
+before the batch stops. Saved outputs stay in `DST`. Stopping cannot restore
+originals already removed.
 
 If the results screen appears, check the saved files and the counts of
 originals removed or kept. Use **> / <** to find the report and log paths.
@@ -237,6 +253,11 @@ recovery instructions. SD config backups stay on the selected card in `Backups`.
 These files can also contain private data; they are not part of a bug report by default.
 
 ## Copy to your Miyoo
+
+Wait for **Batch results** and check the published count. A successful playlist
+batch shows the system's ROM folder after verification. If nothing was published,
+there is nothing new to copy. If any games were skipped or failed, check the
+report before copying files. Older outputs may still be in `DST`.
 
 Copy this batch's `DST` contents, including `.hidden` when present, to that system's
 [ROM folder](#systems-and-rom-folders) on your SD card. For playlists, use
@@ -278,7 +299,10 @@ and try **S** again.
 
 **On** adds the listed file types. **Off** removes them from the game list.
 The checklist keeps the original setting if **On** would make the config
-larger than 1 MiB or **Off** would leave the filter empty.
+larger than 1 MiB or **Off** would leave the filter empty. If a system must stay
+on and every box is still checked, **1** can turn off the other systems.
+Check the boxes again before you apply the changes.
+
 Other file types and the game files themselves stay unchanged. Setup does not
 check, install, or switch emulator cores. The menu's support notes explain which
 cores can use the enabled files.
@@ -297,10 +321,15 @@ To stop setup after choosing **Apply**, press **B / Esc** to return to the SD
 path or **Q** / **Ctrl+C** to exit. An update already being saved may finish
 first. Completed changes and backups remain on the card.
 
-If setup saved changes or backups, review the results before continuing.
-Use **> / <** to find the backup paths. Press **Enter** to continue to the
-destination shown at the bottom of the screen. If you asked to quit or a
-save failed, this closes the app. Check the current settings before retrying.
+If you stop setup after a change, backup or failed save, review the results.
+Use **> / <** to find the backup paths. The bottom of the screen shows where
+**Enter** takes you. After **B / Esc**, you can return to the SD path if no
+save failed. If you asked to quit or a save failed during the interrupted run,
+**Enter** closes the app. Check the current settings before retrying.
+
+If the menu shows **SD setup failed**, use **> / <** to read the full error
+and note the backup paths before closing the app. A failed backup can leave
+an incomplete file. Restore only from a copy listed as verified.
 
 ### Restore an SD configuration
 
@@ -344,6 +373,12 @@ Use UTF-8 for PlayStation CUEs. A UTF-8 byte-order mark is accepted before a
 short blank line or an introductory metadata line such as `REM` or `TITLE`.
 When a mark hides a command, save the CUE as UTF-8 without a byte-order mark
 and retry. Preparation preserves the original CUE bytes.
+
+PCSX ReARMed reads up to 255 bytes at a time. A long line can split a track
+name or make part of a comment look like a new command. If OptiMiyoo reports
+a record boundary, shorten the line in a copy of the CUE. Remove unnecessary
+spaces or shorten the track filename and update the matching `FILE` entry.
+One character can take several bytes in UTF-8.
 
 Save PlayStation CUEs with Windows (CRLF) or Unix (LF) line endings. Old Mac
 (CR) endings can hide a track from the core. If your CUE uses `PREGAP`, use

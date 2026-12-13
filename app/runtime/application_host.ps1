@@ -310,13 +310,17 @@ function Write-ApplicationVerifiedReport([string]$Root,$Result,[switch]$PassThru
                 $stream=[IO.File]::Open($paths[$kind],[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
                 $writer=New-Object IO.StreamWriter($stream,(New-Object Text.UTF8Encoding($true)))
                 if ($kind -eq 'Csv') {
-                    $fields=@('System','Source','Playlist',@{Name='MediaFiles';Expression={$_.DiskImages}},
-                        'Result','Original','RemovedFiles','KeptFiles','RemovalFailures','Detail')
+                    # One ordered export list also supplies the header for an empty batch.
+                    $fields=[ordered]@{
+                        System='System';Source='Source';Playlist='Playlist';MediaFiles='DiskImages'
+                        Result='Result';Original='Original';RemovedFiles='RemovedFiles';KeptFiles='KeptFiles'
+                        RemovalFailures='RemovalFailures';Detail='Detail'
+                    }
                     if ($Result.Results.Count) {
-                        $Result.Results | Select-Object -Property $fields | ConvertTo-SafeReportRow | ConvertTo-Csv -NoTypeInformation |
+                        $Result.Results | ConvertTo-SafeReportRow -Columns $fields | ConvertTo-Csv -NoTypeInformation |
                             ForEach-Object {$writer.WriteLine($_)}
                     } else {
-                        $header=[pscustomobject]@{} | Select-Object -Property $fields | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1
+                        $header=[pscustomobject]$fields | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1
                         $writer.WriteLine($header)
                     }
                 } else {
@@ -370,6 +374,13 @@ function Get-ApplicationBatchResultLines {
     'Published: {0} | Skipped: {1} | Failed: {2}' -f $Result.Written,$skipped,$Result.Failed
     if(-not $Result.Written){'No files were published.'}
     if($Result.Failed){'Some outputs could not be published. Review the details below.'}
+    # Only the parent knows which prepared files reached DST.
+    if($Result.Written -gt 0 -and -not ($Result.Cancelled -or $Result.Failed -or $skipped -or $Result.RemovalFailures) -and
+       $Result.PSObject.Properties['Operation'] -and $Result.Operation -eq 'Playlist'){
+        $system=ConvertTo-SafeExternalLine ([string]$Result.Results[0].System).ToUpperInvariant()
+        "Copy this batch's files from DST to Roms/$system on your SD card."
+        'Include .hidden if present, then refresh the game list in Onion.'
+    }
     ''
     'Source policy: '+(ConvertTo-SafeExternalLine ([string]$Result.SourcePolicy).ToUpperInvariant())
     'Originals in this batch: {0} removed | {1} kept | {2} removal failures' -f $Result.Removed,$Result.Kept,$Result.RemovalFailures
@@ -508,6 +519,7 @@ function Invoke-ApplicationHost {
             $approvedSelection=$nextBatchSelection;$nextBatchSelection=$null
             $menuOnly=($menu -and $Entry -ne 'SD' -and -not $approvedSelection)
             $preparationCancellation=$null
+            $showSdFailure=$false
             $progressDisplay=$false;$previousEffect=$script:DisplayEffect;$cancelled=$false;$sdPlan=$null
             try {
                 if ($Entry -eq 'SD') {
@@ -645,7 +657,11 @@ function Invoke-ApplicationHost {
                     }
                     $script:DisplayEffect=$displayEffect
                     Initialize-Display;$progressDisplay=$true
+                    # A fatal write or restore can leave recovery advice instead
+                    # of a result object. Keep it readable before the launcher exits.
+                    $showSdFailure=$menu -and $interactiveScreen -and -not $originalArguments.NoPause
                     $sdResult=Complete-ApplicationSdSession -Session $sd -Progress $sdProgress -ApplicationSession $session
+                    $showSdFailure=$false
                     # Keep completed SD results through relay shutdown too. Back
                     # can arrive after the final save but before the menu resumes.
                     if (-not $sdResult.Cancelled -or $sdResult.Changed -or $sdResult.Failed -or
@@ -666,7 +682,7 @@ function Invoke-ApplicationHost {
                     $cancelled=$true;$exitCode=137
                 } else {
                     $failureMessage='OptiMiyoo could not complete safely: '+(ConvertTo-SafeExternalLine $failure.Exception.Message)
-                    if ($consoleScreen) {$deferredFailures.Add($failureMessage)}
+                    if ($consoleScreen -or $showSdFailure) {$deferredFailures.Add($failureMessage)}
                     else {Write-Host $failureMessage -ForegroundColor Red}
                     $exitCode=1
                 }
@@ -800,7 +816,18 @@ function Invoke-ApplicationHost {
     } finally {
         # Stop the relay before restoring the caller's primary screen, even if
         # a broker cleanup or a later result prompt failed during unwinding.
-        try {if ($session) {$session.Dispose()}}
+        try {
+            if ($session) {$session.Dispose()}
+            if ($deferredFailures.Count -and $showSdFailure) {
+                try {
+                    $null=Read-ApplicationResult -Lines $deferredFailures.ToArray() -Title 'SD setup failed' -Destination Exit `
+                        -NoAnimation:$NoAnimation -NoColor:$NoColor -DisplayEffect $displayEffect
+                } catch {
+                    # A broken display must not replace the error. The primary
+                    # screen below still receives the full escaped message.
+                }
+            }
+        }
         finally {
             try {if ($consoleScreen) {$consoleScreen.Dispose()}}
             finally {

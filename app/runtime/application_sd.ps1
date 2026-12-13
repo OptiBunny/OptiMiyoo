@@ -322,26 +322,32 @@ function Invoke-ApplicationSdChecklist {
             if(-not $item.Available){$message=$item.Id+': '+$item.Reason+'.';continue}
             $targets=@($item)
         }
-        # The next toggle follows the requested intent. The checkbox previews
-        # only what Apply can actually save from the pinned original.
-        $next='Off'
+        # A refused Off can leave every box checked. Toggle all can still
+        # disable the other systems. If none can turn Off, let a second press
+        # reset the request. A blocked On still counts toward the next toggle.
+        $allChecked=($number -eq 1)
+        $canDisable=$false
+        $allRequestedOn=$true
         foreach($item in $targets){
+            if($item.State -ne 'On'){$allChecked=$false}
+            if(-not $item.OffBlockReason){$canDisable=$true}
             $requested=if($item.Intent -eq 'Keep'){$item.State}else{$item.Intent}
-            if($requested -ne 'On'){$next='On';break}
+            if($requested -ne 'On'){$allRequestedOn=$false}
         }
+        $next=if($allRequestedOn -or ($allChecked -and $canDisable)){'Off'}else{'On'}
         $blocked=0
         foreach($item in $targets){
             $item.Intent=$next
             $reason=if($next -eq 'On'){$item.OnBlockReason}else{$item.OffBlockReason}
             if($reason){
                 $item.State=$item.OriginalState
-                $message=$item.Id+': '+$reason+'.'
                 $blocked++
+                $subject=if($blocked -gt 1){$blocked.ToString()+' systems'}else{$item.Id}
+                $message=$subject+': '+$reason+'.'
             }else{
                 $item.State=$next
             }
         }
-        if($blocked -gt 1){$message=$blocked.ToString()+' settings will stay unchanged.'}
     }
     } finally {if($null -ne $controlC){[Console]::TreatControlCAsInput=$controlC}}
 }

@@ -297,7 +297,10 @@ and try **S** again.
 
 **On** adds the listed file types. **Off** removes them from the game list.
 The checklist keeps the original setting if **On** would make the config
-larger than 1 MiB or **Off** would leave the filter empty.
+larger than 1 MiB or **Off** would leave the filter empty. If a system must stay
+on and every box is still checked, **1** can turn off the other systems.
+Check the boxes again before you apply the changes.
+
 Other file types and the game files themselves stay unchanged. Setup does not
 check, install, or switch emulator cores. The menu's support notes explain which
 cores can use the enabled files.

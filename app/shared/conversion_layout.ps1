@@ -155,7 +155,9 @@ function Get-ConversionSourceGroups([string]$SourceRoot,[string]$DestinationRoot
     [string[]]$extensions=@('.ipf','.dsk');if ($Kind -eq 'C64') {$extensions=@('.nib','.nbz','.g64')}
     $mediaExtensions=[Collections.Generic.HashSet[string]]::new($extensions,[StringComparer]::OrdinalIgnoreCase)
     $scanned=0;$checking=$false
-    while ($pending.Count) {foreach ($file in @([IO.DirectoryInfo]::new($pending.Pop()).GetFileSystemInfos() | Sort-Object Name)) {
+    if ($CancellationCheck) {$null=& $CancellationCheck}
+    Initialize-SourcePolicyNative
+    while ($pending.Count) {foreach ($file in (Get-OrderedSourceEntries $pending.Pop() $CancellationCheck)) {
         if ($CancellationCheck -and $scanned % 128 -eq 0) {& $CancellationCheck}
         if (++$scanned -gt 100000) {throw 'Conversion input scan exceeds the entry limit.'}
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}

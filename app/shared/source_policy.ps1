@@ -27,6 +27,19 @@ function Get-SourcePolicyHash([string]$Path,[scriptblock]$Progress=$null) {
     }
 }
 
+# Poll the host during a large directory read as well as during processing.
+# Keep the callback here so a stop or a read failure retains its original type.
+function Get-OrderedSourceEntries([string]$Directory,[scriptblock]$CancellationCheck=$null) {
+    $reader=$null
+    try {
+        $reader=[OptiMiyoo.SourceDirectory]::new($Directory)
+        while ($reader.ReadPage()) {
+            if ($CancellationCheck) {$null=& $CancellationCheck}
+        }
+        return ,$reader.ByName()
+    } finally {if ($reader) {$reader.Dispose()}}
+}
+
 function New-WindowsNameMap([switch]$InferredTitle) {
     Initialize-SourcePolicyNative
     $comparer=[OptiMiyoo.MediaTitleComparer]::Literal
@@ -60,6 +73,36 @@ using System.Security.Cryptography;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 namespace OptiMiyoo {
+    public sealed class SourceDirectory : IDisposable {
+        private readonly IEnumerator<FileSystemInfo> reader;
+        private readonly List<FileSystemInfo> items = new List<FileSystemInfo>();
+
+        public SourceDirectory(string path) {
+            reader = new DirectoryInfo(path).EnumerateFileSystemInfos().GetEnumerator();
+        }
+
+        public bool ReadPage() {
+            for (int i = 0; i < 128; i++) {
+                if (!reader.MoveNext()) return false;
+                items.Add(reader.Current);
+            }
+            return true;
+        }
+
+        public FileSystemInfo[] ByName() {
+            var entries = items.ToArray();
+            if (entries.Length < 2) return entries;
+            // Match Sort-Object Name for presentation. Keep each literal path intact.
+            var comparer = StringComparer.CurrentCultureIgnoreCase;
+            Array.Sort(entries, delegate(FileSystemInfo a, FileSystemInfo b) {
+                return comparer.Compare(a.Name, b.Name);
+            });
+            return entries;
+        }
+
+        public void Dispose() { reader.Dispose(); }
+    }
+
     public static class PlaylistRetirementPath {
         public static bool IsPresent(string path) {
             // Only confirmed absence makes a retirement candidate inactive.

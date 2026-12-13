@@ -248,14 +248,15 @@ function Assert-PlaylistName([string]$Name) {
 }
 function Get-SourceFiles([string]$Directory,[scriptblock]$CancellationCheck=$null) {
     $pending=[System.Collections.Generic.Stack[string]]::new()
+    Initialize-SourcePolicyNative
     $pending.Push($Directory); [long]$found=0
     while ($pending.Count -gt 0) {
         if($CancellationCheck){& $CancellationCheck}
         $dir=$pending.Pop()
         Show-PreparationProgress 'Scanning SRC' $dir $found -1 'files'
-        $entries=[IO.DirectoryInfo]::new($dir).GetFileSystemInfos()
+        $entries=Get-OrderedSourceEntries $dir $CancellationCheck
         $inspected=0
-        foreach ($item in @($entries | Sort-Object Name)) {
+        foreach ($item in $entries) {
             if($CancellationCheck -and $inspected++ % 128 -eq 0){& $CancellationCheck}
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 Write-Event 'WARNING' ('IGNORED LINK: '+$item.FullName)

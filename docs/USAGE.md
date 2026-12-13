@@ -461,13 +461,26 @@ multi-disc ZIPs.
 
 ## Demo
 
-Choose **D**, then **1** for a walkthrough of the menus, animations, and main
-features. To see one topic, choose **2** for C64, **3** for ZX, **4** for playlists,
-**5** for results and overwrite choices, **6** for the bunny animations, or
-**7** for core support and SD setup. All progress and results are examples;
-the demo does not change game or SD files.
+Choose **D** at the main menu. Press **Enter** for the full walkthrough
+or choose a section by number. The demo uses sample games and SD settings
+and leaves your files alone.
 
-During playback, keys work without Enter:
+| Choice | What you'll see |
+| --- | --- |
+| **1** | The full walkthrough, from the main menu to the animation gallery. |
+| **2** | Converting C64 NIB/NBZ disks to G64 and choosing what to do with the originals. |
+| **3** | Converting ZX Spectrum IPF disks to DSK and keeping existing DSK files. |
+| **4** | Single games, disc order and where playlists store their media. |
+| **5** | A three-game batch, a skipped overwrite, a missing CUE track and a successful retry. |
+| **6** | The bunny animation gallery. |
+| **7** | Core support, SD settings that can't change, verified backups and stopping during a save. |
+
+The **Total** bar tracks your place in the walkthrough. The queue counts
+and time estimates in **5** belong to the example batch. A skipped or failed
+set counts as finished. Check **Published** to see how many outputs reached
+`DST`.
+
+During playback, use these keys without pressing Enter.
 
 - **Space:** pause/resume.
 - **Left / P:** previous screen. **Right / N / Enter:** next screen.

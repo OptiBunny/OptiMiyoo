@@ -789,9 +789,9 @@ function Invoke-ApplicationSdFolderPrompt {
             if([string]::Equals($selected,'Q',[StringComparison]::OrdinalIgnoreCase)){$selected=[pscustomobject]@{Choice='Exit'};break}
             $choice=Resolve-ApplicationSdInput $selected -Literal
             $text=$selected
-            # Retain quoting for a literal trailing space on every retry; a
-            # second Enter must not reinterpret that character as prompt padding.
-            if($selected.EndsWith(' ',[StringComparison]::Ordinal)){$text='"'+$selected+'"'}
+            # Keep spaces inside pasted quotes literal on retry. Another Enter
+            # must not turn a rejected value into a path or a B/Q command.
+            if($selected.StartsWith(' ',[StringComparison]::Ordinal) -or $selected.EndsWith(' ',[StringComparison]::Ordinal)){$text='"'+$selected+'"'}
             if ($choice.Error) {$message=$choice.Error;continue}
             if (-not [IO.Directory]::Exists($choice.Path)) {
                 $message='Folder not found. Check your SD path / B/Esc: Back / Q: Exit';continue

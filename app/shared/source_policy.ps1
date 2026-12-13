@@ -991,7 +991,12 @@ function Add-SourcePolicyJob($Plan,[string]$Id,[string[]]$Paths,[string]$BlockRe
         # before a later job is planned, the earlier failed/skipped owner still protects it.
         if (-not $Plan.References.ContainsKey($full)) {$Plan.References[$full]=New-Object 'System.Collections.Generic.List[string]'}
         $Plan.References[$full].Add($Id)
-        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {continue}
+        # A regular file on a short ASCII drive path needs no provider call.
+        # Keep provider semantics for Unicode components, missing paths and
+        # metadata errors. Probe again for each owner as files can change.
+        $knownLeaf=$full.Length -lt 260 -and [regex]::IsMatch($full,'\A[A-Za-z]:\\[\x20-\x7E]+\z') -and
+            $full.IndexOf(':',2) -lt 0 -and [IO.File]::Exists($full)
+        if (-not $knownLeaf -and -not (Test-Path -LiteralPath $full -PathType Leaf)) {continue}
         $unique[$full]=$true
         if (-not $Plan.Files.ContainsKey($full)) {
             $Plan.Files[$full]=[pscustomobject]@{Path=$full; Owners=$Plan.References[$full]; State='Kept'; Reason='Not processed successfully.'}

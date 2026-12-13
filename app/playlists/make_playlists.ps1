@@ -618,7 +618,21 @@ function Get-Jobs([string]$SourceRoot, $Profile,[scriptblock]$CancellationCheck=
     # PowerShell can ignore characters such as a soft hyphen during -in and
     # -eq. Only literal extensions may select a source for publication or removal.
     $extensions=[Collections.Generic.HashSet[string]]::new([string[]]$Profile.Extensions,[StringComparer]::OrdinalIgnoreCase)
-    $zipFiles=@($files | Where-Object {[StringComparer]::OrdinalIgnoreCase.Equals($_.Extension,'.zip')} | Sort-Object FullName); $queued=0
+    # Poll while selecting media even when every input is for another system.
+    $zipInputs=[Collections.Generic.List[object]]::new()
+    $cues=[Collections.Generic.List[object]]::new()
+    $looseInputs=[Collections.Generic.List[object]]::new()
+    $classified=0
+    foreach ($file in $files) {
+        if ($CancellationCheck -and $classified++ % 128 -eq 0) {& $CancellationCheck}
+        $extension=$file.Extension
+        if ([StringComparer]::OrdinalIgnoreCase.Equals($extension,'.zip')) {$zipInputs.Add($file)}
+        if ($extensions.Contains($extension)) {
+            $looseInputs.Add($file)
+            if ([StringComparer]::OrdinalIgnoreCase.Equals($extension,'.cue')) {$cues.Add($file)}
+        }
+    }
+    $zipFiles=@($zipInputs | Sort-Object FullName); $queued=0
     Show-PreparationProgress 'Grouping ZIP inputs' 'Each archive forms one input set.' 0 $zipFiles.Count 'ZIPs'
     foreach ($file in $zipFiles) {
         if($CancellationCheck -and $queued % 128 -eq 0){& $CancellationCheck}
@@ -629,7 +643,7 @@ function Get-Jobs([string]$SourceRoot, $Profile,[scriptblock]$CancellationCheck=
     }
     $cueTracks=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if ($extensions.Contains('.cue')) {
-        $cues=@($files | Where-Object {[StringComparer]::OrdinalIgnoreCase.Equals($_.Extension,'.cue')}); $checkedCues=0
+        $checkedCues=0
         Show-PreparationProgress 'Reading CUE references' 'Finding companion tracks.' 0 $cues.Count 'CUEs'
         foreach ($cue in $cues) {
             if($CancellationCheck){& $CancellationCheck}
@@ -643,7 +657,15 @@ function Get-Jobs([string]$SourceRoot, $Profile,[scriptblock]$CancellationCheck=
         }
     }
     $groups=New-WindowsNameMap -InferredTitle
-    $looseFiles=@($files | Where-Object {$extensions.Contains($_.Extension) -and -not $cueTracks.Contains($_.FullName)} | Sort-Object FullName); $grouped=0
+    # A companion may precede the CUE that names it. Filter only after reading every CUE.
+    if ($cueTracks.Count) {
+        $inspected=0
+        $looseInputs=@(foreach ($file in $looseInputs) {
+            if ($CancellationCheck -and $inspected++ % 128 -eq 0) {& $CancellationCheck}
+            if (-not $cueTracks.Contains($file.FullName)) {$file}
+        })
+    }
+    $looseFiles=@($looseInputs | Sort-Object FullName); $grouped=0
     Show-PreparationProgress 'Grouping loose media' 'Matching disk and tape labels.' 0 $looseFiles.Count 'files'
     foreach ($file in $looseFiles) {
         if($CancellationCheck -and $grouped % 128 -eq 0){& $CancellationCheck}

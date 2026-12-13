@@ -1181,17 +1181,8 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs,[scriptblock]$CancellationC
                 $key=[IO.Path]::GetFullPath($target.Destination).TrimEnd('\','/')
                 if (-not $seen.Add($key)) {continue}
                 if (-not $activeTargets.Contains($key) -and $inspectedTargets.Add($key)) {
-                    try {
-                        # Windows PowerShell can return no item and no error for
-                        # a missing path under a literal bracketed directory.
-                        # Confirm absence before allowing overlapping retirements.
-                        if($null -eq (Get-Item -LiteralPath $key -Force -ErrorAction Stop)){
-                            $null=[IO.File]::GetAttributes($key)
-                        }
+                    if ([OptiMiyoo.PlaylistRetirementPath]::IsPresent($key)) {
                         [void]$activeTargets.Add($key)
-                    } catch [System.Management.Automation.ItemNotFoundException],[IO.FileNotFoundException],[IO.DirectoryNotFoundException] {
-                        # Only a missing path is an inactive retirement candidate.
-                        # Access and other inspection failures stop planning.
                     }
                 }
                 if (-not $owners.ContainsKey($key)) {

@@ -60,6 +60,15 @@ using System.Security.Cryptography;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 namespace OptiMiyoo {
+    public static class PlaylistRetirementPath {
+        public static bool IsPresent(string path) {
+            // Only confirmed absence makes a retirement candidate inactive.
+            try { File.GetAttributes(path); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+    }
+
     // The host and worker can run different .NET versions on the same Windows
     // system. Use one OS comparison table when identifying game titles.
     public sealed class MediaTitleComparer : IComparer<string> {

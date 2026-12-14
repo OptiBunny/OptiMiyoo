@@ -121,7 +121,10 @@ function Get-ConversionGameIdentity([string]$Relative,[bool]$Archive) {
         $pattern='(?i)\s*[\(\[]\s*(?:disc|disk|side)\s*(\d+[a-z]?|[a-z])(?:\s*(?:of|/)\s*\d+)?\s*[\)\]]'
         $found=[regex]::Matches($title,$pattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
         if ($found.Count -eq 1) {
-            $tag=$found[0].Groups[1].Value.ToLowerInvariant();$title=[regex]::Replace([regex]::Replace($title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant),'\s{2,}',' ').Trim()
+            $tag=$found[0].Groups[1].Value.ToLowerInvariant()
+            # Preserve literal title spacing except for a prefix label's separator.
+            $title=$title.Remove($found[0].Index,$found[0].Length).TrimEnd()
+            if($found[0].Index -eq 0){$title=$title.TrimStart()}
             if (-not $title) {
                 if (-not $parent) {
                     throw ('Unsafe conversion output name. Add a game title before '+(ConvertTo-SafeExternalLine $relative)+' or move the file into a named game folder.')

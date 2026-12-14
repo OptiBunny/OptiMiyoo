@@ -350,6 +350,10 @@ Inside a folder named after the game, `Disc 1.chd` and `Disc 2.chd` also work,
 as do names such as `(Disc 1).chd` and `(Disc 2).chd`.
 For C64 tape sides, use `Game (Side A).tap` and `Game (Side B).tap`.
 
+If conversion puts `Game (Disc 1).g64` and `Disc 2.g64` at the top level
+of `Game.zip`, keep the ZIP name so the playlist can match both discs.
+Match the spacing in the game title exactly, including repeated spaces.
+
 For bare letter labels, include a space, such as `Disc A.chd` or
 `Tape A.tap`, or enclose the label in brackets. Compact numbers such as
 `Disc1.chd` and the common `SideA.tap` / `SideB.tap` names also work.

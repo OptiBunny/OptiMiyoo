@@ -214,6 +214,12 @@ If a ZIP and a loose disk set share a name, look for **ZIP input** or
 **Loose media** in the result details, log, or CSV **Detail** column.
 For example, `Game.zip` and `Game.zip.adf` can both appear as `Game.zip`.
 
+If **Another CUE uses this output** appears after an overwrite fails, the
+results, log and CSV name the CUE relative to `DST` when OptiMiyoo can verify
+the reference. Keep the CUE and its tracks together. Choose a separate
+destination for the new copy. A general failure message means the cause
+could not be confirmed.
+
 If the results say **Could not restore previous output from**, keep the backup
 at the path in the warning. Check the report for the affected output and copy
 the retained files to a separate recovery folder before trying again.

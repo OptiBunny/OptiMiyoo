@@ -416,7 +416,7 @@ function Get-ZipDisks([IO.Compression.ZipArchive]$Archive,[string]$ZipPath,[stri
         $key=(Get-NaturalDiskKey $folded -CaseFolded)+[char]0+$folded+[char]0+$disk
         $ordered.Add($key,$disk)
     }
-    return @(Get-OrderedArchiveMedia @($ordered.Values))
+    return @(Get-OrderedArchiveMedia @($ordered.Values) -ArchiveTitle ([IO.Path]::GetFileNameWithoutExtension($ZipPath)))
 }
 function Assert-ZipExtractionNames([IO.Compression.ZipArchive]$Archive) {
     Assert-ArchiveSandboxMemberBudget $Archive
@@ -523,7 +523,9 @@ function Get-TapeGrouping([string]$Title) {
     if ($tapes.Count -gt 1 -or $sides.Count -gt 1) {$errorText='Ambiguous tape/side tags. Keep one release per set or put it in a game ZIP.'}
     $tag=''; if ($tapes.Count) {$tag=$tapes[0].Groups['tape'].Value}
     if ($sides.Count) {if($tag){$tag+='.'};$tag+=$sides[0].Groups['side'].Value}
-    $name=[regex]::Replace([regex]::Replace($Title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant),'\s{2,}',' ').Trim()
+    # A leading space belongs to the title unless it separates a prefix label.
+    $name=[regex]::Replace($Title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant).TrimEnd()
+    if($found[0].Index -eq 0){$name=$name.TrimStart()}
     [pscustomobject]@{Title=$name; Tag=$tag; Error=$errorText}
 }
 
@@ -557,8 +559,8 @@ function Get-PlaylistMediaIdentity([string]$Relative,[switch]$ArchiveMember) {
         $tag=$tapeGrouping.Tag;$tagged=$true;$title=$tapeGrouping.Title;$errorText=$tapeGrouping.Error
     } elseif ($found.Count -eq 1) {
         $tag=$found[0].Groups[1].Value.ToLowerInvariant();$tagged=$true
-        $title=[regex]::Replace($title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant).Trim()
-        $title=[regex]::Replace($title,'\s{2,}',' ')
+        $title=$title.Remove($found[0].Index,$found[0].Length).TrimEnd()
+        if($found[0].Index -eq 0){$title=$title.TrimStart()}
     } elseif ($allowBareLabel) {
         $bareLabel=[regex]::Match($title,'^(?i:disc|disk|side)\s*(\d+[a-z]?|[a-z])(?:\s*(?:of|/)\s*\d+)?$',([Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant))
         if ($bareLabel.Success) {
@@ -580,17 +582,24 @@ function Get-PlaylistMediaIdentity([string]$Relative,[switch]$ArchiveMember) {
     return [pscustomobject]@{Stem=$stem;Tag=$tag;Tagged=$tagged;Error=$errorText}
 }
 
-function Get-OrderedArchiveMedia([string[]]$Names) {
+function Get-OrderedArchiveMedia([string[]]$Names,[string]$ArchiveTitle='') {
     # An archive can intentionally contain unrelated or untagged media. Only
     # use labels when every member describes the same unambiguous game set.
     # Disk 1 and tape side 1 can coexist; mixed disk/tape archives keep their order.
     if($Names.Count -lt 2){return $Names}
+    # Conversion keeps the original filenames at the root of Game.zip.
+    # A bare Disc 2 can then share the title of Game (Disc 1). Do not
+    # infer that relationship across folders or after renaming the ZIP.
+    if($ArchiveTitle){
+        foreach($name in $Names){if($name.Contains('/')){$ArchiveTitle='';break}}
+    }
     $members=New-Object 'System.Collections.Generic.List[object]';$stem=$null;$tapeSet=$null
     foreach($name in $Names) {
         $isTape=[IO.Path]::GetExtension($name) -in '.tap','.t64'
         if($null -eq $tapeSet){$tapeSet=$isTape}elseif($tapeSet -ne $isTape){return $Names}
         $identity=Get-PlaylistMediaIdentity $name -ArchiveMember
         if(-not $identity.Tagged -or $identity.Error){return $Names}
+        if(-not $identity.Stem){$identity.Stem=$ArchiveTitle}
         if($null -eq $stem){$stem=$identity.Stem}
         elseif(-not (Test-WindowsOrdinalName $stem $identity.Stem)){return $Names}
         $members.Add([pscustomobject]@{Name=$name;Tag=$identity.Tag})
@@ -1640,6 +1649,7 @@ function New-PlaylistReferenceTargets([object[]]$Targets) {
 function Test-PlaylistReferenceTarget([string]$Path,$Targets) {
     if($null -eq $Targets){return $false}
     if($Targets.Exact.Contains($Path)){return $true}
+    if(-not $Targets.Folders.Count){return $false}
     $parent=[IO.Path]::GetDirectoryName($Path)
     while($parent){if($Targets.Folders.Contains($parent)){return $true};$parent=[IO.Path]::GetDirectoryName($parent)}
     return $false
@@ -1881,7 +1891,8 @@ function Update-PlaylistReferenceIndex($Index,[string]$OwnPlaylist,$ReplacedTarg
     foreach($path in $cueFiles){
         # Only a descriptor actually replaced by this transaction is exempt.
         # Its foreign playlist users, if any, retain their separate ownership.
-        if(-not (Test-PlaylistReferenceTarget $path $ReplacedTargets) -and -not $Index.StandaloneCues.ContainsKey($path)){Add-StandaloneCueReference $Index $path}
+        # Retained descriptors passed this refresh's replacement check above.
+        if(-not $Index.StandaloneCues.ContainsKey($path) -and -not (Test-PlaylistReferenceTarget $path $ReplacedTargets)){Add-StandaloneCueReference $Index $path}
     }
     foreach($path in $links){
         if($Index.Guarded.ContainsKey($path)){

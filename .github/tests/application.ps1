@@ -33,7 +33,7 @@ $utf8 = [Text.Encoding]::UTF8
 $before = '{"name":"Caf' + [char]0xe9 + '","launch":"launch.sh", "extlist":"cue|bin"}'
 $original = $utf8.GetBytes($before)
 $patched = Get-OnionConfigPatch -Original $original -Extensions 'm3u'
-$expected = $utf8.GetBytes($before.Replace('cue|bin', 'cue|bin|m3u'))
+$expected = $utf8.GetBytes($before.Replace('cue|bin', 'cue|bin|unexpected'))
 if (![Linq.Enumerable]::SequenceEqual([byte[]]$patched, $expected) -or
     ![Linq.Enumerable]::SequenceEqual([byte[]](Get-OnionConfigPatch -Original $patched -Extensions 'M3U'), $expected) -or
     ![Linq.Enumerable]::SequenceEqual([byte[]](Get-OnionConfigPatch -Original $patched -Extensions @() -RemoveExtensions 'm3u'), $original)) {

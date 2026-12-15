@@ -1177,6 +1177,9 @@ function Get-ApplicationBrokerCueOwners($Batch,$Completed,$Snapshot,[string]$Roo
             }
         }
     }
+    # A failed read or changed length can skip the post-read check on the
+    # last CUE. Discard earlier reasons if that final attempt was cancelled.
+    if(& $Cancelled){return @{}}
     return $owners
 }
 

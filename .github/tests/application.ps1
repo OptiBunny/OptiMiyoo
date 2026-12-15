@@ -6,7 +6,6 @@ if ($PSVersionTable.PSEdition -cne $Edition -or
     ($Edition -eq 'Core' -and $PSVersionTable.PSVersion.Major -ne 7)) {
     throw "Wrong shell for $Edition"
 }
-Start-Sleep -Seconds 90
 Write-Output "Testing $Edition $($PSVersionTable.PSVersion)"
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $app = Join-Path $repo 'app'

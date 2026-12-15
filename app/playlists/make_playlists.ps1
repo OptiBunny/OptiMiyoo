@@ -513,19 +513,33 @@ function New-Playlist([string[]]$DiskNames,[string]$RelativeStem,[string]$Destin
     for ($i=0;$i -lt $DiskNames.Count;$i++) {Write-Event ('MEDIA '+($i+1)) $DiskNames[$i]}
 }
 
-function Get-TapeGrouping([string]$Title) {
+function Get-TapeGrouping([string]$Title,[switch]$AllowBareLabel) {
     $pattern='(?i)\s*[\(\[]\s*(?:(?:tape|cassette)\s*(?<tape>\d+[a-z]?|[a-z])(?:\s*(?:of|/)\s*\d+)?(?:\s+side\s*(?<side>\d+|[a-z])(?:\s*(?:of|/)\s*\d+)?)?|side\s*(?<side>\d+|[a-z])(?:\s*(?:of|/)\s*\d+)?)\s*[\)\]]'
     $found=[regex]::Matches($Title,$pattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    $tapes=@($found | Where-Object {$_.Groups['tape'].Success})
-    $sides=@($found | Where-Object {$_.Groups['side'].Success})
     if ($found.Count -eq 0) {return $null}
-    $errorText=$null
-    if ($tapes.Count -gt 1 -or $sides.Count -gt 1) {$errorText='Ambiguous tape/side tags. Keep one release per set or put it in a game ZIP.'}
-    $tag=''; if ($tapes.Count) {$tag=$tapes[0].Groups['tape'].Value}
-    if ($sides.Count) {if($tag){$tag+='.'};$tag+=$sides[0].Groups['side'].Value}
-    # A leading space belongs to the title unless it separates a prefix label.
-    $name=[regex]::Replace($Title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant).TrimEnd()
+    $errorText=$null;$tape='';$side=''
+    foreach($part in $found){
+        $number=$part.Groups['tape'].Value
+        $letter=$part.Groups['side'].Value
+        if(($number -and $tape) -or ($letter -and $side)){$errorText='Ambiguous tape/side tags. Keep one release per set or put it in a game ZIP.'}
+        if(-not $tape){$tape=$number}
+        if(-not $side){$side=$letter}
+    }
+    # Keep Unicode title spacing away from the separator of a prefix label.
+    $name=[regex]::Replace($Title,$pattern,'',[Text.RegularExpressions.RegexOptions]::CultureInvariant).TrimEnd(' ')
     if($found[0].Index -eq 0){$name=$name.TrimStart()}
+    # A folder or archive can supply the title for Tape 1 (Side A) or
+    # (Tape 1) Side A. Only pair whole, complementary labels at an edge.
+    if($AllowBareLabel -and $name -and $found.Count -eq 1 -and (-not $tape -or -not $side) -and
+       ($found[0].Index -eq 0 -or $found[0].Index+$found[0].Length -eq $Title.Length)){
+        $other=[regex]::Match('('+$name+')','\A'+$pattern+'\z',[Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        if($other.Success){
+            if($side -and -not $other.Groups['side'].Success){$tape=$other.Groups['tape'].Value;$name=''}
+            elseif($tape -and -not $other.Groups['tape'].Success){$side=$other.Groups['side'].Value;$name=''}
+        }
+    }
+    $tag=$tape
+    if($side){if($tag){$tag+='.'};$tag+=$side}
     [pscustomobject]@{Title=$name; Tag=$tag; Error=$errorText}
 }
 
@@ -543,7 +557,7 @@ function Get-PlaylistMediaIdentity([string]$Relative,[switch]$ArchiveMember) {
     }
     $tapeGrouping=$null
     if ([IO.Path]::GetExtension($Relative) -in '.tap','.t64') {
-        $tapeGrouping=Get-TapeGrouping $title
+        $tapeGrouping=Get-TapeGrouping $title -AllowBareLabel:$allowBareLabel
         if ($null -eq $tapeGrouping -and $allowBareLabel) {
             # A bare Side A or Tape 1 Side A inside its game folder has the
             # same identity as Game (Side A) or Game (Tape 1 Side A).
@@ -559,7 +573,7 @@ function Get-PlaylistMediaIdentity([string]$Relative,[switch]$ArchiveMember) {
         $tag=$tapeGrouping.Tag;$tagged=$true;$title=$tapeGrouping.Title;$errorText=$tapeGrouping.Error
     } elseif ($found.Count -eq 1) {
         $tag=$found[0].Groups[1].Value.ToLowerInvariant();$tagged=$true
-        $title=$title.Remove($found[0].Index,$found[0].Length).TrimEnd()
+        $title=$title.Remove($found[0].Index,$found[0].Length).TrimEnd(' ')
         if($found[0].Index -eq 0){$title=$title.TrimStart()}
     } elseif ($allowBareLabel) {
         $bareLabel=[regex]::Match($title,'^(?i:disc|disk|side)\s*(\d+[a-z]?|[a-z])(?:\s*(?:of|/)\s*\d+)?$',([Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant))
@@ -1313,6 +1327,11 @@ function Set-PlaylistOutputConflicts([object[]]$Jobs,[scriptblock]$CancellationC
 
 function Get-PlaylistOutputPlan($Job,[string]$SourceRoot,[string]$DestinationRoot,[string]$Storage,$Media,[string]$SingleStorage='Auto') {
     if ($Storage -notin 'Auto','Zip','Loose','Folders' -or $SingleStorage -notin 'Auto','Zip','Loose','Folders') {throw 'Unknown output storage choice.'}
+    # Every layout checks the previous game folder, including its hidden copy.
+    # The system 5.1 worker strips NEL and NBSP at the end of a full path.
+    if($Job.Stem -cmatch '[\u0085\u00A0]\z'){
+        throw 'Windows PowerShell cannot preserve the final space or line break in this game folder name. Rename the game before retrying. Original kept.'
+    }
     $profile=$Job.Profile
     # DOSBox Pure parses the original first keyword, including any preamble.
     if ($profile.Folder -eq 'DOS' -and $Media.MarkedCue) {
@@ -1429,8 +1448,10 @@ function Get-PlaylistOutputPlan($Job,[string]$SourceRoot,[string]$DestinationRoo
             })
         }
         $dataPath=$dataWrites[0].Destination
-        if ($Job.Zip -and $Media.DiskNames -cnotcontains $dataWrites[0].MemberName) {
-            # Keep archive write order, but report a playable file rather than a companion.
+        # Array.IndexOf uses ordinal string equality. PowerShell containment can
+        # equate a companion's extension with a playable one across a soft hyphen.
+        if ($Job.Zip -and [Array]::IndexOf([string[]]$Media.DiskNames,[string]$dataWrites[0].MemberName) -lt 0) {
+            # Preserve archive write order and report the first playable member.
             $playableNames=[Collections.Generic.HashSet[string]]::new([string[]]$Media.DiskNames,[StringComparer]::Ordinal)
             foreach ($write in $dataWrites) {
                 if ($playableNames.Contains($write.MemberName)) {$dataPath=$write.Destination;break}

@@ -60,8 +60,10 @@ function Invoke-ZXExplicitOutputs([string]$Root,[string]$Storage,[string]$Source
         if ($item.Converter -eq 'HxC') {
             if (-not $script:ExplicitEngineReady) {
                 if (-not (Ensure-HxC)) {throw 'Bundled HxC engine could not start.'}
-                $item | Add-Member NoteProperty DisplayName $item.Name -Force
-                if (-not (Ensure-CapsIPFReady $item)) {throw 'CAPS/IPF preflight failed; original kept.'}
+                # The group already staged this exact member. Use a separate
+                # bounded preflight copy without extracting the ZIP again.
+                $probe=[pscustomobject]@{Type='File';InputPath=$source;DisplayName=$item.Name}
+                if (-not (Ensure-CapsIPFReady $probe)) {throw 'CAPS/IPF preflight failed; original kept.'}
                 $script:ExplicitEngineReady=$true
             }
             $shortInput=Join-Path $temp 'disk.ipf';$shortOutput=Join-Path $temp 'disk.dsk'

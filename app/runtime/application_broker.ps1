@@ -1085,6 +1085,104 @@ function Open-ApplicationBrokerBackup($State,[string]$Destination,[string]$Backu
     return [OptiMiyoo.ApplicationBrokerLease]::OpenBackup($Backup,$Folder,$manifest.Names,$manifest.Lengths,$manifest.Hashes,$manifest.Directories)
 }
 
+function Get-ApplicationBrokerCueTarget([string]$Path,$Files,$Folders) {
+    if($Files.ContainsKey($Path)){return $Files[$Path]}
+    if($Folders.get_Count()){
+        $parent=[IO.Path]::GetDirectoryName($Path)
+        while($parent){
+            if($Folders.ContainsKey($parent)){return $Folders[$parent]}
+            $parent=[IO.Path]::GetDirectoryName($parent)
+        }
+    }
+}
+
+# The worker returns only completion IDs. After publication and cleanup,
+# describe only references the host can verify independently.
+function Get-ApplicationBrokerCueOwners($Batch,$Completed,$Snapshot,[string]$Root,$Cancelled,$ReferenceIndex=$null) {
+    $owners=@{}
+    $files=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $folders=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $pending=0
+    foreach($job in $Batch.Jobs.Values){
+        if($job.BlockedReason -or $job.Decision -ne 'Overwrite' -or $Completed.Contains($job.JobId)){continue}
+        if(& $Cancelled){return @{}}
+        $existing=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach($conflict in $job.Conflicts){[void]$existing.Add($conflict.Destination)}
+        foreach($target in @($job.Writes)+@($job.Retired)){
+            if(-not $existing.Contains($target.Destination)){continue}
+            if($target.Folder){$folders[$target.Destination]=$job.JobId}
+            else{$files[$target.Destination]=$job.JobId}
+        }
+        $pending++
+    }
+    if(-not $pending){return $owners}
+
+    # A live playlist index can rule out unrelated, read-locked CUEs.
+    # Never use the index alone to name an owner in a report.
+    $possible=$null
+    if($Batch.Operation -eq 'Playlist' -and $ReferenceIndex -and
+       -not $ReferenceIndex.Closed -and -not $ReferenceIndex.Disabled -and
+       $ReferenceIndex.StandaloneCues.get_Count() -and
+       $ReferenceIndex.Root.Equals([IO.Path]::GetFullPath($Root).TrimEnd('\','/'),[StringComparison]::OrdinalIgnoreCase)){
+        $possible=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach($target in @($files.get_Keys())+@($folders.get_Keys())){
+            if(& $Cancelled){return @{}}
+            if($ReferenceIndex.Exact.ContainsKey($target)){$possible.UnionWith($ReferenceIndex.Exact[$target])}
+            if($folders.ContainsKey($target) -and $ReferenceIndex.Folders.ContainsKey($target)){
+                $possible.UnionWith($ReferenceIndex.Folders[$target])
+            }
+        }
+    }
+
+    # Always report the same first verified owner, independent of inventory
+    # order. A missing, changed or unreadable CUE cannot supply a reason.
+    $names=[Collections.Generic.List[string]]::new()
+    $visited=0
+    foreach($relative in $Snapshot.Files.get_Keys()){
+        if((++$visited % 256) -eq 0 -and (& $Cancelled)){return @{}}
+        if($relative.EndsWith('.cue',[StringComparison]::OrdinalIgnoreCase)){$names.Add($relative)}
+    }
+    $names.Sort([StringComparer]::Ordinal)
+    $count=0;$bytes=0L;$references=0
+    foreach($relative in $names){
+        if(& $Cancelled){return @{}}
+        $expected=$Snapshot.Files[$relative]
+        if($expected.Length -gt 1MB){continue}
+        $path=Join-Path $Root $relative
+        if($null -ne $possible -and -not $possible.Contains($path) -and
+           $ReferenceIndex.StandaloneCues.ContainsKey($path) -and $ReferenceIndex.Cues[$path].Descriptor){continue}
+        $bytes+=$expected.Length
+        if(++$count -gt 4096 -or $bytes -gt 16MB){break}
+        $lease=$null
+        try {
+            $lease=Open-SourcePolicyReadLease $path $Root
+            if($lease.Stream.Length -ne $expected.Length){continue}
+            $lease.Verify($expected.Hash,$null)
+            $tracks=@(& $Batch.Module {
+                param($path,$root,$operation)
+                if($operation -eq 'Playlist'){Get-PlaylistCueDependencies $path $root}
+                else{Get-ConversionCueDependencies $path $root}
+            } $path $Root $Batch.Operation)
+        } catch {continue}
+        finally {if($lease){$lease.Dispose()}}
+        if(& $Cancelled){return @{}}
+        $references+=$tracks.Count
+        if($references -gt 100000){break}
+        $own=Get-ApplicationBrokerCueTarget $path $files $folders
+        foreach($track in $tracks){
+            $id=Get-ApplicationBrokerCueTarget $track $files $folders
+            if($id -and $id -ne $own -and -not $owners.ContainsKey($id)){
+                $owners[$id]=ConvertTo-SafeExternalLine $relative
+                if($owners.Count -eq $pending){return $owners}
+            }
+        }
+    }
+    # A failed read or changed length can skip the post-read check on the
+    # last CUE. Discard earlier reasons if that final attempt was cancelled.
+    if(& $Cancelled){return @{}}
+    return $owners
+}
+
 function Complete-ApplicationBrokerBatch {
     param([Parameter(Mandatory=$true)]$Session,[Parameter(Mandatory=$true)][string]$BatchId,
           [string[]]$CompletedJobIds=@(),[Parameter(Mandatory=$true)]$ReceiptStore,[scriptblock]$CancellationCheck=$null)
@@ -1239,6 +1337,10 @@ function Complete-ApplicationBrokerBatch {
         # A cancellation deferred during the last connected deletion still
         # cancels the remaining UI flow, without undoing that completed set.
         [void](& $checkCancellation)
+        $cueOwners=@{}
+        if(-not $cancellation.Requested -and $ids.Count -lt $batch.Jobs.Count){
+            $cueOwners=Get-ApplicationBrokerCueOwners $batch $ids $state.DestinationSnapshot $dst $checkCancellation $referenceIndex
+        }
         if($cancellation.Requested){
             foreach($file in $batch.SourcePlan.Files.Values){
                 if($file.State -notin 'Removed','Failed'){$file.State='Kept';$file.Reason='Application cancelled; remaining originals kept.'}
@@ -1256,6 +1358,7 @@ function Complete-ApplicationBrokerBatch {
                 $detail='The worker did not complete this input; original kept.'
                 $uncompletedResult='Failed'
                 if($job.BlockedReason){$detail=$job.BlockedReason;$uncompletedResult=$job.BlockedResult}elseif($job.Decision -eq 'Skip'){$detail='Overwrite declined; original kept.';$uncompletedResult='Skipped'}elseif($cancellation.Requested -and $ids.Contains($job.JobId)){$detail='Application cancelled before publication; original kept.';$uncompletedResult='Skipped'}
+                elseif($cueOwners.ContainsKey($job.JobId)){$detail='Another CUE uses this output (DST/'+$cueOwners[$job.JobId]+'). Original kept. Use a separate DST.'}
                 $results.Add([pscustomobject]@{JobId=$job.JobId;SourceKey=$job.SourceKey;Result=$uncompletedResult;Detail=$detail})
             }
         }

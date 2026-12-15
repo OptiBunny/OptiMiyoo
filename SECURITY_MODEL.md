@@ -341,7 +341,9 @@ supported track numbers before native conversion. The trusted parent independent
 validates the bytes from its held input stream. Declared track 85 is refused
 because the bundled converter does not process it; the whole input is retained
 instead of silently dropping that track. These checks do not prove faithful
-conversion. IPF validation streams
+conversion. ZX preflight copies the selected image from the prepared group
+into a bounded scratch file. A ZIP member comes from the group's isolated
+extraction. IPF validation streams
 record lengths and CRCs, including DATA payload bounds and supplied checksums,
 from a held input stream before HxC inspection or conversion. The trusted native
 broker independently applies the same checks, so a worker cannot skip input

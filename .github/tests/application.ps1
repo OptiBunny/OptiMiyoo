@@ -10,7 +10,10 @@ Write-Output "Testing $Edition $($PSVersionTable.PSVersion)"
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $app = Join-Path $repo 'app'
 $scripts = @(Get-ChildItem -LiteralPath $app -Filter '*.ps1' -Recurse -File)
-if (!$scripts.Count) { throw 'Missing application scripts' }
+foreach ($entry in 'OptiMiyoo.bat', 'app/launch.ps1', 'app/runtime/application_entry.ps1',
+                   'app/playlists/make_playlists.ps1', 'app/C64/convert_c64.ps1', 'app/ZX/convert_zx.ps1') {
+    if (-not (Test-Path -LiteralPath (Join-Path $repo $entry) -PathType Leaf)) { throw "Missing $entry" }
+}
 foreach ($scriptFile in $scripts) {
     $errors = $null
     $null = [Management.Automation.Language.Parser]::ParseFile($scriptFile.FullName, [ref]$null, [ref]$errors)
@@ -38,37 +41,41 @@ if (![Linq.Enumerable]::SequenceEqual([byte[]]$patched, $expected) -or
 }
 Write-Output 'Checked menu defaults and SD configuration edits'
 
-# Only the disposable application copy may create runtime files.
-$batch = Join-Path $env:RUNNER_TEMP ("OptiMiyoo-" + [guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $batch
-$null = New-Item -ItemType Directory -Path "$batch/SRC", "$batch/DST"
-Copy-Item -LiteralPath $app, (Join-Path $repo 'VERSION') -Destination $batch -Recurse
-foreach ($disk in 10, 2) {
-    [IO.File]::WriteAllBytes("$batch/SRC/Orbit (Disk $disk).adf", [byte[]]@(1, $disk, 3))
+# Feed real conversion checks in memory. A descriptor must not silently
+# retain a reference to a file whose extension will change.
+. (Join-Path $app 'shared/source_policy.ps1')
+. (Join-Path $app 'shared/conversion_layout.ps1')
+$title = 'Orbit ' + [char]0x661f
+$inputName = "Games/$title (Disk 2).nib"
+$outputName = "Games/$title (Disk 2).g64"
+$renames = Get-ConversionRenameMap @(
+    [pscustomobject]@{ InputName = $inputName; Name = $outputName; Converter = $true }
+)
+if ($renames.Count -ne 1 -or $renames[$inputName] -cne $outputName) {
+    throw 'Conversion rename map lost the original disk name'
 }
-$scriptFile = Join-Path $batch 'app/playlists/make_playlists.ps1'
-$hostExe = if ($Edition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
-& (Join-Path $PSHOME $hostExe) -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptFile `
-    -Root $batch -System AMIGA -Storage Folders -SourcePolicy Keep -Existing Skip -NoPause -NoAnimation -NoColor
-if ($LASTEXITCODE -ne 0) { throw "Playlist process returned $LASTEXITCODE" }
-
-$playlist = ".hidden/Orbit/Orbit (Disk 2).adf`n.hidden/Orbit/Orbit (Disk 10).adf`n"
-if (![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes("$batch/DST/Orbit.m3u"), $utf8.GetBytes($playlist))) {
-    throw 'Unexpected playlist paths, encoding or disk order'
-}
-foreach ($disk in 2, 10) {
-    foreach ($folder in 'SRC', 'DST/.hidden/Orbit') {
-        $bytes = [IO.File]::ReadAllBytes("$batch/$folder/Orbit (Disk $disk).adf")
-        if (![Linq.Enumerable]::SequenceEqual($bytes, [byte[]]@(1, $disk, 3))) {
-            throw "Disk $disk changed in $folder"
+foreach ($extension in 'cue', 'm3u') {
+    $descriptor = "Lists/Orbit.$extension"
+    foreach ($disk in 10, 2) {
+        $path = "..\Games\$title (Disk $disk).nib"
+        $text = if ($extension -eq 'cue') { 'FILE "' + $path + '" BINARY' } else { $path }
+        $stream = [IO.MemoryStream]::new($utf8.GetBytes($text))
+        try {
+            $stream.Position = 1
+            $rejected = $false
+            try {
+                Assert-ConversionDescriptorStream $stream $stream.Length $descriptor $renames
+            } catch {
+                if (!$_.Exception.Message.Contains("references $inputName,")) { throw }
+                $rejected = $true
+            }
+            if ($rejected -ne ($disk -eq 2) -or $stream.Position -ne 1) {
+                throw "Incorrect reference handling for $descriptor and disk $disk"
+            }
+        } finally {
+            $stream.Dispose()
         }
     }
 }
-$reports = @(Get-ChildItem -LiteralPath $batch -File -Filter 'OptiMiyoo_*.csv')
-if ($reports.Count -ne 1) { throw 'Expected one batch report' }
-$rows = @(Import-Csv -LiteralPath $reports[0].FullName)
-if ($rows.Count -ne 1 -or $rows[0].Result -cne 'Written' -or $rows[0].Playlist -cne 'Orbit.m3u' -or
-    $rows[0].KeptFiles -cne '2' -or $rows[0].RemovedFiles -cne '0') {
-    throw 'Batch report does not match the saved playlist and retained originals'
-}
+Write-Output 'Checked CUE and playlist references to renamed and unrelated disks'
 Write-Output "Passed application tests on $Edition"

@@ -1,0 +1,45 @@
+name: Public Windows regression tests
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: OptiMiyoo public Windows tests
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out the proposed merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the application on Windows PowerShell and PowerShell 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $test = Join-Path $env:GITHUB_WORKSPACE '.github/tests/application.ps1'
+          $modulePath = $env:PSModulePath
+          try {
+            foreach ($edition in 'Desktop', 'Core') {
+              $shell = if ($edition -eq 'Desktop') {
+                Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+              } else {
+                Join-Path $PSHOME 'pwsh.exe'
+              }
+              $env:PSModulePath = $null
+              $lines = @(& $shell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test -Edition $edition)
+              $code = $LASTEXITCODE
+              $lines | Write-Host
+              if ($code -ne 0 -or $lines[-1] -cne "Passed application tests on $edition") {
+                throw "Application tests failed or did not finish on $edition"
+              }
+            }
+          } finally {
+            $env:PSModulePath = $modulePath
+          }

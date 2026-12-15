@@ -1098,7 +1098,7 @@ function Get-ApplicationBrokerCueTarget([string]$Path,$Files,$Folders) {
 
 # The worker returns only completion IDs. After publication and cleanup,
 # describe only references the host can verify independently.
-function Get-ApplicationBrokerCueOwners($Batch,$Completed,$Snapshot,[string]$Root,$Cancelled) {
+function Get-ApplicationBrokerCueOwners($Batch,$Completed,$Snapshot,[string]$Root,$Cancelled,$ReferenceIndex=$null) {
     $owners=@{}
     $files=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     $folders=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1117,18 +1117,42 @@ function Get-ApplicationBrokerCueOwners($Batch,$Completed,$Snapshot,[string]$Roo
     }
     if(-not $pending){return $owners}
 
-    # One bounded pass over the original inventory for all missing jobs.
-    # A missing, changed or unreadable descriptor cannot supply an explanation.
-    $count=0;$bytes=0L;$references=0;$visited=0
+    # A live playlist index can rule out unrelated, read-locked CUEs.
+    # Never use the index alone to name an owner in a report.
+    $possible=$null
+    if($Batch.Operation -eq 'Playlist' -and $ReferenceIndex -and
+       -not $ReferenceIndex.Closed -and -not $ReferenceIndex.Disabled -and
+       $ReferenceIndex.StandaloneCues.get_Count() -and
+       $ReferenceIndex.Root.Equals([IO.Path]::GetFullPath($Root).TrimEnd('\','/'),[StringComparison]::OrdinalIgnoreCase)){
+        $possible=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach($target in @($files.get_Keys())+@($folders.get_Keys())){
+            if(& $Cancelled){return @{}}
+            if($ReferenceIndex.Exact.ContainsKey($target)){$possible.UnionWith($ReferenceIndex.Exact[$target])}
+            if($folders.ContainsKey($target) -and $ReferenceIndex.Folders.ContainsKey($target)){
+                $possible.UnionWith($ReferenceIndex.Folders[$target])
+            }
+        }
+    }
+
+    # Always report the same first verified owner, independent of inventory
+    # order. A missing, changed or unreadable CUE cannot supply a reason.
+    $names=[Collections.Generic.List[string]]::new()
+    $visited=0
     foreach($relative in $Snapshot.Files.get_Keys()){
         if((++$visited % 256) -eq 0 -and (& $Cancelled)){return @{}}
-        if(-not $relative.EndsWith('.cue',[StringComparison]::OrdinalIgnoreCase)){continue}
+        if($relative.EndsWith('.cue',[StringComparison]::OrdinalIgnoreCase)){$names.Add($relative)}
+    }
+    $names.Sort([StringComparer]::Ordinal)
+    $count=0;$bytes=0L;$references=0
+    foreach($relative in $names){
         if(& $Cancelled){return @{}}
         $expected=$Snapshot.Files[$relative]
         if($expected.Length -gt 1MB){continue}
+        $path=Join-Path $Root $relative
+        if($null -ne $possible -and -not $possible.Contains($path) -and
+           $ReferenceIndex.StandaloneCues.ContainsKey($path) -and $ReferenceIndex.Cues[$path].Descriptor){continue}
         $bytes+=$expected.Length
         if(++$count -gt 4096 -or $bytes -gt 16MB){break}
-        $path=Join-Path $Root $relative
         $lease=$null
         try {
             $lease=Open-SourcePolicyReadLease $path $Root
@@ -1141,6 +1165,7 @@ function Get-ApplicationBrokerCueOwners($Batch,$Completed,$Snapshot,[string]$Roo
             } $path $Root $Batch.Operation)
         } catch {continue}
         finally {if($lease){$lease.Dispose()}}
+        if(& $Cancelled){return @{}}
         $references+=$tracks.Count
         if($references -gt 100000){break}
         $own=Get-ApplicationBrokerCueTarget $path $files $folders
@@ -1311,7 +1336,7 @@ function Complete-ApplicationBrokerBatch {
         [void](& $checkCancellation)
         $cueOwners=@{}
         if(-not $cancellation.Requested -and $ids.Count -lt $batch.Jobs.Count){
-            $cueOwners=Get-ApplicationBrokerCueOwners $batch $ids $state.DestinationSnapshot $dst $checkCancellation
+            $cueOwners=Get-ApplicationBrokerCueOwners $batch $ids $state.DestinationSnapshot $dst $checkCancellation $referenceIndex
         }
         if($cancellation.Requested){
             foreach($file in $batch.SourcePlan.Files.Values){

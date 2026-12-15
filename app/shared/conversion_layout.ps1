@@ -123,7 +123,7 @@ function Get-ConversionGameIdentity([string]$Relative,[bool]$Archive) {
         if ($found.Count -eq 1) {
             $tag=$found[0].Groups[1].Value.ToLowerInvariant()
             # Preserve literal title spacing except for a prefix label's separator.
-            $title=$title.Remove($found[0].Index,$found[0].Length).TrimEnd()
+            $title=$title.Remove($found[0].Index,$found[0].Length).TrimEnd(' ')
             if($found[0].Index -eq 0){$title=$title.TrimStart()}
             if (-not $title) {
                 if (-not $parent) {
@@ -307,6 +307,12 @@ function New-ConversionGroups([object[]]$Items,[string]$SourceRoot,[string]$Dest
             }
         }
         $folder=$Storage -eq 'Folders';$loose=($Storage -eq 'Loose' -or ($auto -and $group.Items[0].Type -eq 'Loose'));$relativeData=$group.Stem
+        # System PowerShell strips a trailing NEL or NBSP from a folder path.
+        # Reject the affected group before its shortened path can claim a peer.
+        if ($folder -and $relativeData -cmatch '[\u0085\u00A0]\z') {
+            if(-not $group.Error){$group.Error='Windows PowerShell cannot preserve the final space or line break in this game folder name. Rename the game or choose ZIP storage. Original kept.'}
+            continue
+        }
         if ($Storage -eq 'Zip') {$relativeData+='.zip'}
         $writes=[Collections.Generic.List[object]]::new();$primary=$null
         if ($loose) {

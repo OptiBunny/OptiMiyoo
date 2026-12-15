@@ -355,6 +355,14 @@ to restore, and reports how many earlier config updates remain in place.
 Inside a folder named after the game, `Disc 1.chd` and `Disc 2.chd` also work,
 as do names such as `(Disc 1).chd` and `(Disc 2).chd`.
 For C64 tape sides, use `Game (Side A).tap` and `Game (Side B).tap`.
+Inside a game folder or ZIP, you can also pair `Tape 1 (Side A).tap`
+with `(Tape 1) Side B.tap`. Keep each tape and side combination unique.
+
+If a game title ends in a nonbreaking space (U+00A0) or a next-line
+character (U+0085), Windows PowerShell can drop that character from
+the folder name. OptiMiyoo keeps the originals for that game and skips
+playlist generation or conversion to folders. Rename the game to retry.
+For conversion, you can also choose ZIP storage.
 
 If conversion puts `Game (Disc 1).g64` and `Disc 2.g64` at the top level
 of `Game.zip`, keep the ZIP name so the playlist can match both discs.

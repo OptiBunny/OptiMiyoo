@@ -2370,6 +2370,16 @@ function Get-MioPreviewScenes([string]$Section='Tour') {
             'ZIPs: DST/Demo Solo.zip',
             'Folders: DST/Demo Solo/Demo Solo (Disc 1).chd',
             'Loose files: DST/Demo Solo (Disc 1).chd');Detail='Single-game storage is independent of .hidden storage.';Duration=11000},
+        @{Group='Playlists';Mood='idle';Stage='C64 tapes with mixed labels';System='MENU';Menu=@(
+            'Two files in SRC/Game/',
+            '  (Tape 1) Side B.tap',
+            '  Tape 1 (Side A).tap','',
+            'Choose Folders for C64 playlist media.',
+            'OptiMiyoo sorts by tape number, then side.','',
+            'DST/Game.m3u lists side A first.',
+            '.hidden/Game/Tape 1 (Side A).tap',
+            '.hidden/Game/(Tape 1) Side B.tap','',
+            'Use each tape and side combination only once.');Detail='Both labels identify sides of the same tape.';Duration=14000},
         @{Group='Playlists';Mood='idle';Stage='Copy to the SD card';System='MENU';Menu=@(
             'Copy the contents of DST to the system''s ROM folder.',
             'Include .hidden when it exists.',
@@ -2411,6 +2421,15 @@ function Get-MioPreviewScenes([string]$Section='Tour') {
             'Enter / B / Esc: Main menu | Q: Exit');Detail='The sample report and log share the same batch name.';Duration=18000},
         @{Group='Results';Mood='check';Stage='Retrying a corrected disk set';System='RESULT';Game='Demo Discs.zip';Detail='Restore Track 02.bin and retry this set.';Total=1;Progress=$true;CompleteSet=$true;Duration=5000},
         @{Group='Results';Mood='happy';Stage='Corrected set complete';System='RESULT';Game='Demo Discs.zip';Detail='One verified output saved to DST.';Progress=$true;Complete=$true;Total=1;Ok=1},
+        @{Group='Results';Mood='oops';Stage='Overwrite blocked by another CUE';System='MENU';Menu=@(
+            'In a separate PlayStation batch, you choose',
+            'Overwrite for Game.cue and Track.bin.',
+            'DST/Other.cue still needs DST/Track.bin.','',
+            'The results, CSV and log explain the failure.',
+            'Another CUE uses this output (DST/Other.cue).',
+            'Original kept. Use a separate DST.','',
+            'Leave Other.cue and its track together.',
+            'Retry the new game in an empty DST.');Detail='The existing files in DST stay intact.';Duration=14000},
         @{Group='Results';Mood='wait';Stage='No matching inputs';System='EMPTY BATCH';Game='Demo empty SRC';Detail='Add matching files to SRC, then start a new batch.';Status='No matching inputs';Total=0},
         @{Group='Results';Mood='wait';Stage='Stopping a batch';System='MENU';Menu=@(
             'Use B or Esc to stop and return to output settings.',

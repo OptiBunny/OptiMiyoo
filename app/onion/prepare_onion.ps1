@@ -310,7 +310,7 @@ try {
                 if ($stream.Length -gt 1MB) {throw 'config.json exceeds the supported 1 MiB text limit.'}
                 $memory=New-Object IO.MemoryStream
                 try {$stream.CopyTo($memory); $original=$memory.ToArray()} finally {$memory.Dispose()}
-                $null=Get-OnionConfigExtensionData $original
+                $snapshot=Get-OnionConfigExtensionData $original
             } catch {
                 # Invalid or inaccessible configs remain unverified skips.
                 # Patch/write failures below still fail the whole preparation.
@@ -319,8 +319,8 @@ try {
                 continue
             }
             try {
-                if ($disable) {$newBytes=Get-OnionConfigPatch -Original $original -Extensions @() -RemoveExtensions $extensions}
-                else {$newBytes=Get-OnionConfigPatch -Original $original -Extensions $extensions}
+                if ($disable) {$newBytes=New-OnionConfigPatchFromSnapshot -Data $snapshot -Extensions @() -RemoveExtensions $extensions}
+                else {$newBytes=New-OnionConfigPatchFromSnapshot -Data $snapshot -Extensions $extensions}
             } catch [IO.InvalidDataException] {
                 $filterKeep=$_.Exception.Data['OptiMiyoo.OnionFilterKeep']
                 if($filterKeep -ceq 'Unfiltered' -or $filterKeep -ceq 'LastExtension'){

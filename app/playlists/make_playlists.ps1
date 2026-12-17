@@ -513,7 +513,7 @@ function New-Playlist([string[]]$DiskNames,[string]$RelativeStem,[string]$Destin
     for ($i=0;$i -lt $DiskNames.Count;$i++) {Write-Event ('MEDIA '+($i+1)) $DiskNames[$i]}
 }
 
-function Get-TapeGrouping([string]$Title,[switch]$AllowBareLabel) {
+function Get-TapeGrouping([string]$Title,[string]$BareLabelExclusion='') {
     $pattern='(?i)\s*[\(\[]\s*(?:(?:tape|cassette)\s*(?<tape>\d+[a-z]?|[a-z])(?:\s*(?:of|/)\s*\d+)?(?:\s+side\s*(?<side>\d+|[a-z])(?:\s*(?:of|/)\s*\d+)?)?|side\s*(?<side>\d+|[a-z])(?:\s*(?:of|/)\s*\d+)?)\s*[\)\]]'
     $found=[regex]::Matches($Title,$pattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
     if ($found.Count -eq 0) {return $null}
@@ -530,7 +530,10 @@ function Get-TapeGrouping([string]$Title,[switch]$AllowBareLabel) {
     if($found[0].Index -eq 0){$name=$name.TrimStart()}
     # A folder or archive can supply the title for Tape 1 (Side A) or
     # (Tape 1) Side A. Only pair whole, complementary labels at an edge.
-    if($AllowBareLabel -and $name -and $found.Count -eq 1 -and (-not $tape -or -not $side) -and
+    # Compact letters inside brackets are explicit. Only the remaining
+    # unbracketed part could be an ordinary title such as Taper or Sides.
+    if($BareLabelExclusion -and $name -and $found.Count -eq 1 -and (-not $tape -or -not $side) -and
+       -not [regex]::IsMatch($name,$BareLabelExclusion,[Text.RegularExpressions.RegexOptions]::CultureInvariant) -and
        ($found[0].Index -eq 0 -or $found[0].Index+$found[0].Length -eq $Title.Length)){
         $other=[regex]::Match('('+$name+')','\A'+$pattern+'\z',[Text.RegularExpressions.RegexOptions]::CultureInvariant)
         if($other.Success){
@@ -546,18 +549,18 @@ function Get-TapeGrouping([string]$Title,[switch]$AllowBareLabel) {
 function Get-PlaylistMediaIdentity([string]$Relative,[switch]$ArchiveMember) {
     $parent=([string][IO.Path]::GetDirectoryName($Relative.Replace('/',[IO.Path]::DirectorySeparatorChar))).Replace('\','/')
     $title=[IO.Path]::GetFileNameWithoutExtension($Relative);$tag='';$tagged=$false;$usedFolderTitle=$false;$errorText=$null
-    $allowBareLabel=([bool]$parent -or $ArchiveMember)
-    if ($allowBareLabel) {
+    $joinedWord=''
+    if ($parent -or $ArchiveMember) {
         # A folder can be a collection, not proof that an ordinary title
         # such as Disco or Taper is a disc/tape label. Compact numbers and
         # SideA/SideB are clear labels; other letters need a separator.
         # Check each marker in compound tape labels too.
         $joinedWord='(?i)\b(?:(?:disc|disk|tape|cassette)[a-z]|side[c-z])'
-        $allowBareLabel=-not [regex]::IsMatch($title,$joinedWord,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
     }
+    $allowBareLabel=$joinedWord -and -not [regex]::IsMatch($title,$joinedWord,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
     $tapeGrouping=$null
     if ([IO.Path]::GetExtension($Relative) -in '.tap','.t64') {
-        $tapeGrouping=Get-TapeGrouping $title -AllowBareLabel:$allowBareLabel
+        $tapeGrouping=Get-TapeGrouping $title -BareLabelExclusion $joinedWord
         if ($null -eq $tapeGrouping -and $allowBareLabel) {
             # A bare Side A or Tape 1 Side A inside its game folder has the
             # same identity as Game (Side A) or Game (Tape 1 Side A).
@@ -619,8 +622,19 @@ function Get-OrderedArchiveMedia([string[]]$Names,[string]$ArchiveTitle='') {
         $members.Add([pscustomobject]@{Name=$name;Tag=$identity.Tag})
     }
     $tags=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $keys=[string[]]::new($Names.Count);$numeric=$true;$i=0
     foreach($member in $members) {
-        if(-not $tags.Add((Get-NaturalDiskKey $member.Tag))){throw 'Ambiguous archive set: repeated disk/tape label. Separate alternate releases.'}
+        $key=Get-NaturalDiskKey $member.Tag
+        if(-not $tags.Add($key)){throw 'Ambiguous archive set: repeated disk/tape label. Separate alternate releases.'}
+        $keys[$i++]=$key
+        if($key -cnotmatch '^[0-9]+$'){$numeric=$false}
+    }
+    if($numeric){
+        # As for loose sets, unique numeric keys cannot tie. Sort a copy
+        # so the archive inventory keeps its original member order.
+        $ordered=$Names.Clone()
+        [Array]::Sort([Array]$keys,[Array]$ordered,[Collections.IComparer][StringComparer]::Ordinal)
+        return $ordered
     }
     return @($members | Sort-Object @{Expression={Get-NaturalDiskKey $_.Tag}},@{Expression={Get-NaturalDiskKey $_.Name}} | ForEach-Object {$_.Name})
 }
@@ -2447,7 +2461,7 @@ try {
     $playlistReferenceIndex=New-PlaylistReferenceIndex (Join-Path $Root 'DST')
     Complete-PreparationProgress
     foreach ($job in $jobs) {
-        Set-ApplicationCurrentJob $job.SourceKey
+        $brokerJob=Set-ApplicationCurrentJob $job.SourceKey -PassThru
         $profile=$job.Profile; $script:DiskExtensions=@($profile.Extensions)
         $script:UiGame=$job.Stem; $script:UiSystem=$job.System; $script:UiLastStage=''
         Write-Event 'GAME' ('{0}/{1} | {2}/{3}' -f ($script:Processed+1),$script:Total,$job.System,$job.Source)
@@ -2486,6 +2500,7 @@ try {
                 Draw-DisplayPanel
                 continue
             }
+            if ($brokerJob.BlockedReason) {throw $brokerJob.BlockedReason}
             $isMulti=$diskNames.Count -gt 1
             if ($isMulti) {
                 if ($zipMode -and -not $profile.ZipMemberPlaylist) {

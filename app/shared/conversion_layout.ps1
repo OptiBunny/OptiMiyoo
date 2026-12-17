@@ -703,7 +703,7 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
     try {
     Complete-PreparationProgress
     foreach ($group in $Groups) {
-        Set-ApplicationCurrentJob $group.SourceKey
+        $brokerJob=Set-ApplicationCurrentJob $group.SourceKey -PassThru
         $script:UiGame=$group.Source;$script:UiLastStage=''
         $temp=$null;$tempOwned=$false;$tempIdentity='';$tempLease=$null;$commit=$null;$outputLocks=New-Object 'Collections.Generic.List[IDisposable]';$leases=New-Object 'System.Collections.Generic.List[IDisposable]';$hashes=@{}
         try {
@@ -717,6 +717,7 @@ function Invoke-ConversionGroupBatch([object[]]$Groups,[string]$Root,[string]$So
                 }
                 throw $group.Error
             }
+            if ($brokerJob.BlockedReason) {throw $brokerJob.BlockedReason}
             $conflicts=@($group.Plan.DataWrites | Where-Object {Test-Path -LiteralPath $_.Destination});$overwrite=$false
             if ($conflicts.Count) {
                 $choice=$policy

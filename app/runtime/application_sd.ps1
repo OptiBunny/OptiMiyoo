@@ -420,7 +420,7 @@ function Complete-ApplicationSdSession {
     $state.Completed=$true
     $results=New-Object 'Collections.Generic.List[object]';$stagedLeases=New-Object 'Collections.Generic.List[object]'
     $changed=0;$failed=0;$skipped=0;$cancelled=$false;$backupSetLease=$null
-    $primaryFailure=$null;$cleanupFailures=New-Object 'Collections.Generic.List[object]'
+    $primaryFailure=$null;$recoveryIncluded=$false;$cleanupFailures=New-Object 'Collections.Generic.List[object]'
     try {
         # Freeze and validate the entire selected snapshot before any original
         # write. Extra child files are never imported or executed.
@@ -502,6 +502,7 @@ function Complete-ApplicationSdSession {
                     catch{
                         $recovery='SD restoration failed; restore '+$file.Path+' from verified backup '+$backupPath+' before using this card.'
                         $recovery+=Get-ApplicationSdRecoverySummary $state $changed $backupPath
+                        $recoveryIncluded=$true
                         throw $recovery
                     }
                 }
@@ -525,6 +526,7 @@ function Complete-ApplicationSdSession {
                 }
             }
             if($cleanupFailures.Count){
+                $recoveryIncluded=$true
                 if($writeFailure){
                     # Closing a failed buffered backup may fail too. Preserve
                     # the write cause and the partial outcome the host must show.
@@ -542,7 +544,14 @@ function Complete-ApplicationSdSession {
         if(-not $cancelled -and $Progress){$null=& $Progress 'SD setup finished' ('Updated: {0}; skipped: {1}; failed: {2}.' -f $changed,$skipped,$failed) $configs.Count $configs.Count 'systems'}
         return [pscustomobject]@{Changed=$changed;Skipped=$skipped;Failed=$failed;Cancelled=$cancelled;BackupRoot=$state.BackupRoot;VerifiedBackups=$state.VerifiedBackups.ToArray();UnverifiedBackups=$state.UnverifiedBackups.ToArray();Results=$results.ToArray()}
     }catch{
-        $primaryFailure=$_
+        $primaryFailure=$_.Exception
+        # A relay or input failure between saves, including the final stop
+        # check, can bypass the result object after a backup was created.
+        if(-not $recoveryIncluded -and ($state.VerifiedBackups.Count -or $state.UnverifiedBackups.Count)){
+            $message=$primaryFailure.Message+(Get-ApplicationSdRecoverySummary $state $changed)
+            $primaryFailure=[IO.IOException]::new($message,$primaryFailure)
+            throw $primaryFailure
+        }
         throw
     }finally{
         foreach($resource in @($stagedLeases.ToArray())+@($backupSetLease)){
@@ -551,7 +560,7 @@ function Complete-ApplicationSdSession {
         }
         if($cleanupFailures.Count){
             if($primaryFailure){
-                $primaryFailure.Exception.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($cleanupFailures | ForEach-Object {$_.Exception.Message})
+                $primaryFailure.Data['OptiMiyoo.SdCleanupFailures']=[string[]]@($cleanupFailures | ForEach-Object {$_.Exception.Message})
             }else{throw (New-ApplicationSdCleanupFailure $state $changed $cleanupFailures)}
         }
     }

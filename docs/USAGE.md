@@ -181,7 +181,12 @@ Choose **1: Keep originals** (default) to leave the files in `SRC`.
 finished files in `DST`. Skipped or failed files are kept, as are files still
 needed by a playlist that remains in `SRC`.
 
-If a file or folder with the same name already exists in `DST`:
+If a file or folder already exists in `DST`, OptiMiyoo checks whether it can
+prepare that output before asking about replacement. For example, if the
+destination folder differs only in capitalization, check the reported folder
+name and correct the spelling before retrying.
+
+Use these keys when OptiMiyoo asks about an existing output.
 
 | Key | Action |
 | --- | --- |
@@ -334,7 +339,8 @@ save failed. If you asked to quit or a save failed during the interrupted run,
 **Enter** closes the app. Check the current settings before retrying.
 
 If the menu shows **SD setup failed**, use **> / <** to read the full error
-and note the backup paths before closing the app. A failed backup can leave
+and note the backup paths before closing the app. If input stops working during
+a save, check how many updates finished before you retry. A failed backup can leave
 an incomplete file. Restore only from a copy listed as verified.
 
 ### Restore an SD configuration
@@ -356,7 +362,9 @@ Inside a folder named after the game, `Disc 1.chd` and `Disc 2.chd` also work,
 as do names such as `(Disc 1).chd` and `(Disc 2).chd`.
 For C64 tape sides, use `Game (Side A).tap` and `Game (Side B).tap`.
 Inside a game folder or ZIP, you can also pair `Tape 1 (Side A).tap`
-with `(Tape 1) Side B.tap`. Keep each tape and side combination unique.
+with `(Tape 1) Side B.tap`. For lettered tapes, `(TapeA) Side A.tap` and
+`(TapeA) Side B.tap` form a pair too. Keep each tape and side combination
+unique.
 
 If a game title ends in a nonbreaking space (U+00A0) or a next-line
 character (U+0085), Windows PowerShell can drop that character from

@@ -391,6 +391,9 @@ Keep originals is the default. Source-policy and overwrite choices come from the
 parent's trusted prompts or explicit supported caller policy, not worker output.
 Overwrite approval does not waive checks for foreign references or unrelated
 contents. The parent derives conflicts and allowed output names independently.
+Jobs rejected during planning receive no overwrite identifier. The worker
+checks the rejection before asking about replacements. The parent still
+rejects completion of a blocked job regardless of the worker's response.
 Destination playlist reference checks separate a VICE `DISK_FILE|DISK_LABEL`
 entry at its first literal ASCII pipe before expanding filename candidates.
 Both indexed and uncached checks protect the filename candidates and their CUE
@@ -533,6 +536,8 @@ if flushing or closing a staged config fails before registration.
 
 Selections begin with Keep. The parent validates fixed profile IDs and On/Off
 intentions and computes the exact permitted config bytes from captured originals.
+The worker parses its own staged copy once to prepare the edit. The parent
+uses its own copy for verification and checks the original again before writing.
 Checklist IDs and Keep/On/Off tokens use exact ordinal identity. Explicit caller
 IDs use ordinal case-insensitive matching, including for duplicate/conflict
 checks; malformed aliases are refused before selection finalization.
@@ -559,6 +564,8 @@ of earlier updates kept. A later stream-close error must not replace that advice
 cleanup still attempts to release every held lease. When a backup write and its
 buffered close both fail, the diagnostic retains the write cause and reports
 completed updates and incomplete backup paths without labelling them verified.
+If the input relay fails between saves or during the final stop check, the
+error includes completed updates and the verification status of each backup.
 Recovery paths retain their native characters until the host visibly escapes
 controls, so advice never silently drops characters from a recovery destination.
 Interactive menu failures allow paging through the diagnostic before exit.

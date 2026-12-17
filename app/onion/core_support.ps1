@@ -431,7 +431,7 @@ function Get-OnionConfigExtensionData([byte[]]$Original) {
     $value=Get-OnionConfigStringSpan -Raw $raw -Property extlist
     $encoded=$raw.Substring($value.Start,$value.End-$value.Start)
     if(-not (Test-OnionExtensionJson $encoded $value.Value)){throw 'SD config does not have a valid top-level extension list.'}
-    return [pscustomobject]@{Raw=$raw;Span=$value;Encoding=$utf8}
+    return [pscustomobject]@{Raw=$raw;Span=$value;Encoding=$utf8;Original=$Original}
 }
 
 function New-OnionFilterKeepException([string]$Kind) {
@@ -445,9 +445,14 @@ function New-OnionFilterKeepException([string]$Kind) {
 }
 
 function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]$RemoveExtensions=@(),[ref]$OriginalAssessment) {
+    # The parent always parses its own capture, independently of the worker.
+    $data=Get-OnionConfigExtensionData $Original
+    return New-OnionConfigPatchFromSnapshot $data $Extensions $RemoveExtensions $OriginalAssessment
+}
+
+function New-OnionConfigPatchFromSnapshot($Data,[string[]]$Extensions,[string[]]$RemoveExtensions=@(),$OriginalAssessment=$null) {
     # Only the extlist string contents may change. Retained tokens keep their
     # literal JSON spelling; launcher settings and unrelated bytes stay intact.
-    $data=Get-OnionConfigExtensionData $Original
     $raw=$data.Raw;$value=$data.Span;$utf8=$data.Encoding
     $remove=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach($extension in $RemoveExtensions){
@@ -495,7 +500,7 @@ function Get-OnionConfigPatch([byte[]]$Original,[string[]]$Extensions,[string[]]
         $existing=[Collections.Generic.HashSet[string]]::new($decoded.Split([char]'|'),[StringComparer]::OrdinalIgnoreCase)
         $missing=@($Extensions | Where-Object {-not $existing.Contains($_)})
     }
-    if($missing.Count -eq 0 -and $retained -ceq $encoded){return ,$Original}
+    if($missing.Count -eq 0 -and $retained -ceq $encoded){return ,$Data.Original}
     $addition=$missing -join '|'
     if($addition.Length -eq 0 -and -not $keptExtension){
         throw (New-OnionFilterKeepException 'LastExtension')

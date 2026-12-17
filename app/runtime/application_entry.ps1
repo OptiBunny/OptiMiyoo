@@ -104,12 +104,13 @@ function Read-ApplicationSourcePolicy {
     return [string]$reply.Choice
 }
 
-function Set-ApplicationCurrentJob([string]$SourceKey) {
+function Set-ApplicationCurrentJob([string]$SourceKey,[switch]$PassThru) {
     if (-not (Test-ApplicationWorker)) {return}
     $context=$global:OptiMiyooApplicationContext
     $key=$SourceKey.Replace('\','/')
     $context.CurrentJob=$null
     if ($context.JobIndex.ContainsKey($key)) {$context.CurrentJob=$context.JobIndex[$key]}
+    if ($PassThru) {return $context.CurrentJob}
 }
 
 function Complete-ApplicationCurrentJob {

@@ -488,8 +488,8 @@ and leaves your files alone.
 | **1** | The full walkthrough, from the main menu to the animation gallery. |
 | **2** | Converting C64 NIB/NBZ disks to G64 and choosing what to do with the originals. |
 | **3** | Converting ZX Spectrum IPF disks to DSK and keeping existing DSK files. |
-| **4** | Single games, disc order and where playlists store their media. |
-| **5** | A three-game batch, a skipped overwrite, a missing CUE track and a successful retry. |
+| **4** | Single games, playlist storage, disc order and how mixed tape labels sort side A before side B. |
+| **5** | A three-game batch with a skip and a missing track, a successful retry, and a separate overwrite blocked by another CUE. |
 | **6** | The bunny animation gallery. |
 | **7** | Core support, SD settings that can't change, verified backups and stopping during a save. |
 
